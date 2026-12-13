@@ -8,6 +8,7 @@
 //!   bcmtool upload <file.hex> [--control] [--force] [--cm3]
 //!                                         patchram download (same state machine as the driver)
 //!   bcmtool hci <hexbytes>                send a raw HCI command, print events for 1 s
+//!   bcmtool probe <out.txt>               run read-only HCI queries, one line per command (diffable)
 //!   bcmtool rom-reset                     force a watchdog reset (bus fault at 0x60000) back to
 //!                                         pristine ROM (patchram cleared), wait for re-enumeration
 //!
@@ -292,6 +293,55 @@ fn rom_reset(verbose: bool) -> Res<()> {
     Err("controller did not come back within 20 s".into())
 }
 
+/// Read-only HCI queries describing the controller (name, opcode, params).
+const PROBES: &[(&str, u16, &[u8])] = &[
+    ("Read_Local_Version", 0x1001, &[]),
+    ("Read_Local_Supported_Commands", 0x1002, &[]),
+    ("Read_Local_Supported_Features", 0x1003, &[]),
+    ("Read_Local_Extended_Features p0", 0x1004, &[0]),
+    ("Read_Local_Extended_Features p1", 0x1004, &[1]),
+    ("Read_Local_Extended_Features p2", 0x1004, &[2]),
+    ("Read_Buffer_Size", 0x1005, &[]),
+    ("Read_BD_ADDR", 0x1009, &[]),
+    ("Read_Data_Block_Size", 0x100A, &[]),
+    ("Read_Local_Supported_Codecs", 0x100B, &[]),
+    ("Read_Local_Name", 0x0C14, &[]),
+    ("Read_Class_of_Device", 0x0C23, &[]),
+    ("Read_Voice_Setting", 0x0C25, &[]),
+    ("Read_Num_Supported_IAC", 0x0C38, &[]),
+    ("Read_Page_Scan_Type", 0x0C46, &[]),
+    ("Read_Simple_Pairing_Mode", 0x0C55, &[]),
+    ("Read_Inquiry_Response_TX_Power", 0x0C58, &[]),
+    ("Read_Default_Erroneous_Data_Reporting", 0x0C5A, &[]),
+    ("Read_LE_Host_Support", 0x0C6C, &[]),
+    ("Read_Secure_Connections_Host_Support", 0x0C79, &[]),
+    ("Read_Authenticated_Payload_Timeout h0", 0x0C7B, &[0, 0]),
+    ("LE_Read_Buffer_Size", 0x2002, &[]),
+    ("LE_Read_Local_Supported_Features", 0x2003, &[]),
+    ("LE_Read_Adv_Channel_TX_Power", 0x2007, &[]),
+    ("LE_Read_White_List_Size", 0x200F, &[]),
+    ("LE_Read_Supported_States", 0x201C, &[]),
+    ("LE_Read_Suggested_Default_Data_Length", 0x2023, &[]),
+    ("LE_Read_Resolving_List_Size", 0x202A, &[]),
+    ("LE_Read_Maximum_Data_Length", 0x202F, &[]),
+    ("LE_Read_PHY h0", 0x2030, &[0, 0]),
+    ("BRCM_Read_Verbose_Config", 0xFC79, &[]),
+];
+
+fn cmd_probe(h: &mut Hci, path: &str) -> Res<()> {
+    let mut out = String::new();
+    for (name, op, params) in PROBES {
+        let line = match h.command(&hci::build_command(*op, params)) {
+            Ok(ret) => format!("{op:04X} {name:<40} ok   {}", hex(&ret)),
+            Err(e) => format!("{op:04X} {name:<40} ERR  {e}"),
+        };
+        println!("{line}");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))
+}
+
 fn run(args: &[String]) -> Res<()> {
     let verbose = args.iter().any(|a| a == "-v");
     let args: Vec<&str> = args.iter().map(|s| s.as_str()).filter(|a| *a != "-v").collect();
@@ -317,6 +367,7 @@ fn run(args: &[String]) -> Res<()> {
             hexdump(a, &out);
             Ok(())
         }
+        "probe" => cmd_probe(&mut h, arg(1)?),
         "dump" => cmd_dump(&mut h, num(arg(1)?)?, num(arg(2)?)?, arg(3)?),
         "write" => {
             let a = num(arg(1)?)?;

@@ -94,7 +94,6 @@ version = "0.1.0"
 name = "bcmtool"
 version = "0.1.0"
 dependencies = [
- "bcm-fwimage",
  "bcm-patchram",
  "nusb",
 ]
