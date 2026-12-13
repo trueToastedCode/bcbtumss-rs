@@ -1,0 +1,27 @@
+[package]
+name = "chipfw"
+description = "Open patchram firmware for the Broadcom BCM20702A1 (runs on the controller's ARM7/9 Thumb core)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not part of the host workspace: different toolchain (nightly), target and std.
+[workspace]
+
+[[bin]]
+name = "chipfw"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = true
+
+[profile.dev]
+panic = "abort"
+opt-level = "s"

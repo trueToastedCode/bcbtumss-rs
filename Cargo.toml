@@ -1,6 +1,7 @@
 # bcbtums-rs workspace
 #   crates/bcm-patchram  portable no_std core (host-testable)
 #   tools/patchram-cli   host CLI
+#   chipfw               chip firmware (separate workspace, nightly, thumbv4t)
 #   driver               WDM kernel driver - needs the WDK, build it with scripts\build.ps1
 #
 # `cargo test` / `cargo build` without -p only touch the default members, so the
@@ -9,6 +10,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/bcm-patchram", "crates/bcm-fwimage", "tools/patchram-cli", "tools/bcmtool", "driver"]
+exclude = ["chipfw"]   # chip firmware: nightly + thumbv4t, see chipfw/
 default-members = ["crates/bcm-patchram", "crates/bcm-fwimage", "tools/patchram-cli", "tools/bcmtool"]
 
 [workspace.package]

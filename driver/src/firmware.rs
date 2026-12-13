@@ -84,6 +84,18 @@ impl DeviceKey {
     }
 }
 
+impl DeviceKey {
+    pub unsafe fn set_string(&self, name: &str, value: &str) {
+        let mut uname = UString::new(name);
+        let mut us = uname.as_unicode();
+        let mut data: Vec<u16> = value.encode_utf16().collect();
+        data.push(0);
+        unsafe {
+            let _ = ZwSetValueKey(self.0, &mut us, 0, REG_SZ, data.as_mut_ptr() as PVOID, (data.len() * 2) as u32);
+        }
+    }
+}
+
 impl Drop for DeviceKey {
     fn drop(&mut self) {
         unsafe { let _ = ZwClose(self.0); }
@@ -318,6 +330,7 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
             };
         };
 
+        let ok = !matches!(outcome, Outcome::Failed { .. });
         match outcome {
             Outcome::AlreadyCurrent { build } => {
                 println!("bcbtums_rs: controller already runs build {}", build);
@@ -337,6 +350,9 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
                 key.set_dword(REG_RESULT, 0x1FF);
             }
         }
+        if ok {
+            run_probes(&key, lower, &pipes, &mut asm);
+        }
     }
 }
 
@@ -355,5 +371,75 @@ unsafe fn query_build(lower: PDEVICE_OBJECT, pipes: &usb::Pipes, asm: &mut Event
             }
         }
         None
+    }
+}
+fn hex_bytes(s: &str) -> Vec<u8> {
+    let digits: Vec<u8> = s.bytes().filter(|c| c.is_ascii_hexdigit()).collect();
+    digits
+        .chunks_exact(2)
+        .map(|p| {
+            let v = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            v(p[0]) << 4 | v(p[1])
+        })
+        .collect()
+}
+
+fn push_hex(out: &mut alloc::string::String, b: &[u8]) {
+    const H: &[u8; 16] = b"0123456789ABCDEF";
+    for (i, x) in b.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push(H[(x >> 4) as usize] as char);
+        out.push(H[(x & 15) as usize] as char);
+    }
+}
+
+/// Dev option `PatchRamProbe` (REG_SZ): HCI commands in hex, separated by ';'
+/// (e.g. "F0 FC 00; 01 10 00"). Each is sent after the download; the
+/// Command Complete / Status events are stored in `PatchRamProbeResult`, one
+/// line per command - lets us test firmware features without leaving the
+/// Windows Bluetooth stack.
+unsafe fn run_probes(key: &DeviceKey, lower: PDEVICE_OBJECT, pipes: &usb::Pipes, asm: &mut EventAssembler) {
+    unsafe {
+        let Some(spec) = key.string("PatchRamProbe") else { return };
+        let spec = spec.to_string_lossy();
+        let mut out = alloc::string::String::new();
+        for c in spec.split(';') {
+            let cmd = hex_bytes(c);
+            if cmd.len() < 3 {
+                continue;
+            }
+            let op = u16::from_le_bytes([cmd[0], cmd[1]]);
+            push_hex(&mut out, &cmd[..2]);
+            out.push_str(" ->");
+            if !wdm::nt_success(usb::send_control(lower, &cmd)) {
+                out.push_str(" send failed\n");
+                continue;
+            }
+            let mut done = false;
+            for _ in 0..8 {
+                match usb::read_event(lower, pipes, asm, 2000) {
+                    Ok(Some(ev)) => {
+                        let is_cc = ev.len() >= 5 && ev[0] == 0x0E && u16::from_le_bytes([ev[3], ev[4]]) == op;
+                        let is_cs = ev.len() >= 6 && ev[0] == 0x0F && u16::from_le_bytes([ev[4], ev[5]]) == op;
+                        if is_cc || is_cs {
+                            out.push(' ');
+                            push_hex(&mut out, &ev);
+                            done = true;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            if !done {
+                out.push_str(" no response");
+            }
+            out.push('\n');
+        }
+        key.set_string("PatchRamProbeResult", &out);
+        println!("bcbtums_rs: probe results stored");
     }
 }

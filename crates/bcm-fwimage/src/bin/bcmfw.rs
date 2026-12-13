@@ -2,15 +2,19 @@
 //!
 //!   bcmfw info  <image.hex>
 //!       list config entries, patch slots and code blobs
-//!   bcmfw build --hw <broadcom.hex> --build <n> [--name <device name>] -o <out.hex>
+//!   bcmfw build --hw <broadcom.hex> --build <n> [--name <device name>] [--elf <chipfw.elf>] -o <out.hex>
 //!       our own image: hardware/RF config tables taken from the Broadcom
 //!       file, Broadcom's patches (tag 0x08), init hooks (0x0B) and code blobs
 //!       dropped, our build number (tag 0x69) and optional device name (0x41).
+//!       --elf adds our firmware: its loadable segments become RAM blobs and
+//!       every `.bcbtums.hooks` entry (rom_addr, target) becomes a patch slot
+//!       holding a Thumb `BL target` at rom_addr.
 //!       Name the output ..._<build>.hex so the driver's version check matches.
 
 use std::process::ExitCode;
 
 use bcm_fwimage::*;
+use bcm_fwimage::thumb;
 
 const TAG_INIT_HOOK: u8 = 0x0B;
 const TAG_BUILD: u8 = 0x69;
@@ -80,9 +84,33 @@ fn build(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    // (our own patches + blobs are appended here once they exist)
+    let mut blobs = Vec::new();
+    if let Some(elf_path) = get("--elf") {
+        let elf = bcm_fwimage::elf::parse(&std::fs::read(&elf_path).map_err(|e| format!("{elf_path}: {e}"))?)?;
+        let config_end = CONFIG_BASE + 0x1000; // config TLVs must stay below our code
+        for s in &elf.segments {
+            if s.addr < config_end || s.addr + s.data.len() as u32 > 0x000A_0000 {
+                return Err(format!("segment {:#x}+{:#x} outside patch RAM", s.addr, s.data.len()));
+            }
+            blobs.push(Blob { addr: s.addr, data: s.data.clone() });
+        }
+        for (slot, h) in elf.hooks.iter().enumerate() {
+            if h.rom_addr % 4 != 0 || h.rom_addr >= 0x0006_0000 {
+                return Err(format!("hook at {:#x}: must be a 4-byte aligned ROM address", h.rom_addr));
+            }
+            let insn = thumb::encode_bl_bw(thumb::BranchKind::Bl, h.rom_addr, h.target & !1)
+                .ok_or(format!("hook {:#x} -> {:#x}: BL out of range", h.rom_addr, h.target))?;
+            entries.push(Entry::Patch(Patch { slot: slot as u8, rom_addr: h.rom_addr, insn, code_addr: 0, code: vec![] }));
+            println!("  hook slot {slot:3}: ROM {:#07x} -> BL {:#07x}", h.rom_addr, h.target & !1);
+        }
+        let code: usize = elf.segments.iter().map(|s| s.data.len()).sum();
+        println!("  code: {code} bytes in {} segment(s) from {elf_path}", elf.segments.len());
+    }
     entries.push(Entry::Config { tag: TAG_END, data: vec![] });
-    let img = FwImage { entries, blobs: vec![] };
+    let img = FwImage { entries, blobs };
+    if img.config_bytes().len() > 0x1000 {
+        return Err("config area exceeds 4 KiB".into());
+    }
     std::fs::write(&out, img.to_hex(0xF0)).map_err(|e| format!("{out}: {e}"))?;
     println!("{out}: kept {kept} hw/config entries from {hw}, dropped {dropped} (patches/hooks), build {build}");
     Ok(())

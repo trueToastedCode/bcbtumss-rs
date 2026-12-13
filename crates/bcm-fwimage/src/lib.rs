@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod elf;
 pub mod thumb;
 
 /// Where the BCM20702A1 ROM expects the config TLVs.
