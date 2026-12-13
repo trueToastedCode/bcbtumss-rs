@@ -11,9 +11,15 @@
 //! Stage 2:  BR/EDR RSSI (feature bit 0x01): Read_Absolute_RSSI,
 //!           Monitor_Rssi / Cancel_Monitor_Rssi with HCI_VS_MSFT_RSSI_Event
 //!           (threshold and periodic events; verified on hardware, build 3005).
+//! Stage 3a: the same monitors for LE connections (feature bit 0x02).
+//! Stage 3b: LE advertisement monitoring and filtering (bits 0x04/0x08):
+//!           LE_Monitor_Advertisement v1, Cancel, Set_Advertisement_Filter_
+//!           Enable, LE_Monitor_Device_Event (logic in advmon.rs; advertising
+//!           reports are intercepted before the ROM builds the HCI event).
 
 use core::cell::UnsafeCell;
 
+use crate::advmon::{self, AdvMon, DeviceEvent, Queue, Record};
 use crate::hci::{err, Cmd, Resp};
 use crate::rom::{self, Rssi, Timer};
 
@@ -23,19 +29,24 @@ pub const OPCODE: u16 = 0xFD78;
 const SUB_READ_SUPPORTED_FEATURES: u8 = 0x00;
 const SUB_MONITOR_RSSI: u8 = 0x01;
 const SUB_CANCEL_MONITOR_RSSI: u8 = 0x02;
+const SUB_LE_MONITOR_ADV: u8 = 0x03;
+const SUB_LE_CANCEL_MONITOR_ADV: u8 = 0x04;
+const SUB_LE_SET_ADV_FILTER_ENABLE: u8 = 0x05;
 const SUB_READ_ABSOLUTE_RSSI: u8 = 0x06;
 
 const FEATURE_RSSI_BREDR: u64 = 0x01;
-/// Report feature bit 0x01 to the host.
-const ADVERTISE_RSSI: bool = true;
+const FEATURE_RSSI_LE: u64 = 0x02;
+const FEATURE_RSSI_LE_ADV: u64 = 0x04;
+const FEATURE_LE_ADV_MONITOR: u64 = 0x08;
 
-/// Supported_features bitmap (8 octets).
-pub const FEATURES: u64 = if ADVERTISE_RSSI { FEATURE_RSSI_BREDR } else { 0 };
+/// Supported_features bitmap (8 octets). Same set as Broadcom's 1780 patch.
+pub const FEATURES: u64 = FEATURE_RSSI_BREDR | FEATURE_RSSI_LE | FEATURE_RSSI_LE_ADV | FEATURE_LE_ADV_MONITOR;
 
 /// Prefix of every Microsoft-defined vendor event we send (0xFF event).
 /// Value is ours to choose; "bR" for bcbtums-rs.
 pub const EVENT_PREFIX: &[u8] = &[0x62, 0x52];
 const MS_EVENT_RSSI: u8 = 0x01;
+const MS_EVENT_LE_MONITOR_DEVICE: u8 = 0x02;
 
 /// RSSI value meaning "not available" in MSFT return parameters.
 const RSSI_UNAVAILABLE: u8 = 127;
@@ -88,12 +99,50 @@ const IDLE: Monitor = Monitor {
     count: 0,
 };
 
+/// Something to send to the host once we are back on the caller's stack.
+#[derive(Clone, Copy)]
+enum Msg {
+    Rssi { status: u8, handle: u16, rssi: u8 },
+    Device(DeviceEvent),
+    Report(Record),
+}
+
+const OUTBOX: usize = 16;
+
+struct Outbox {
+    head: usize,
+    len: usize,
+    items: [Option<Msg>; OUTBOX],
+}
+
+impl Outbox {
+    fn push(&mut self, m: Msg) {
+        if self.len < OUTBOX {
+            self.items[(self.head + self.len) % OUTBOX] = Some(m);
+            self.len += 1;
+        }
+    }
+    fn pop(&mut self) -> Option<Msg> {
+        if self.len == 0 {
+            return None;
+        }
+        let m = self.items[self.head].take();
+        self.head = (self.head + 1) % OUTBOX;
+        self.len -= 1;
+        m
+    }
+}
+
 struct State {
     mon: [Monitor; MAX_MONITORS],
     timer: Timer,
     timer_ready: bool,
     running: bool,
     samples: u32,
+    adv: AdvMon,
+    dev_q: Queue<DeviceEvent, 8>,
+    rep_q: Queue<Record, 4>,
+    out: Outbox,
 }
 
 struct Shared(UnsafeCell<State>);
@@ -105,12 +154,46 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
     timer_ready: false,
     running: false,
     samples: 0,
+    adv: AdvMon::new(),
+    dev_q: Queue::new(),
+    rep_q: Queue::new(),
+    out: Outbox { head: 0, len: 0, items: [None; OUTBOX] },
 }));
 
 /// All access to STATE goes through here, with interrupts (and thereby
-/// thread switches between the HCI and the timer thread) off.
+/// thread switches between the HCI, link-layer and timer threads) off.
 fn locked<R>(f: impl FnOnce(&mut State) -> R) -> R {
     rom::with_irqs_off(|| f(unsafe { &mut *STATE.0.get() }))
+}
+
+/// Run `body(arg)` with IRQs off on the private stack (see stack.rs), then
+/// send whatever it queued from the caller's stack.
+fn run_private(arg: u32, body: extern "C" fn(u32)) {
+    rom::with_irqs_off(|| unsafe { crate::stack::run(arg, body) });
+    drain();
+}
+
+/// Send queued messages, one at a time (pop under the lock, send outside).
+fn drain() {
+    while let Some(m) = locked(|s| s.out.pop()) {
+        match m {
+            Msg::Rssi { status, handle, rssi } => send_rssi_event(status, handle, rssi),
+            Msg::Device(e) => send_device_event(&e),
+            Msg::Report(r) => rom::send_le_adv_report(&r),
+        }
+    }
+}
+
+/// Move the advertisement monitor's outputs into the outbox.
+fn collect_adv(s: &mut State) {
+    for e in s.dev_q.iter() {
+        s.out.push(Msg::Device(*e));
+    }
+    for r in s.rep_q.iter() {
+        s.out.push(Msg::Report(*r));
+    }
+    s.dev_q = Queue::new();
+    s.rep_q = Queue::new();
 }
 
 /// Number of 100 ms samples taken so far (exposed by FCF0 for checking the
@@ -119,8 +202,24 @@ pub fn samples() -> u32 {
     locked(|s| s.samples)
 }
 
+/// 0xFCF1 data: filter enabled, monitors, tracked devices, reports seen
+/// (LE32), reports passed on (LE32). Only counts while monitors/filter are
+/// active (otherwise the batch is not inspected).
+pub fn adv_stats() -> [u8; 11] {
+    locked(|s| {
+        let (m, d) = s.adv.counts();
+        let mut r = [0u8; 11];
+        r[0] = s.adv.filter_enabled() as u8;
+        r[1] = m;
+        r[2] = d;
+        r[3..7].copy_from_slice(&s.adv.reports_in.to_le_bytes());
+        r[7..11].copy_from_slice(&s.adv.reports_out.to_le_bytes());
+        r
+    })
+}
+
 fn update_timer(s: &mut State) {
-    let want = s.mon.iter().any(|m| m.active);
+    let want = s.mon.iter().any(|m| m.active) || s.adv.active();
     let t: *mut Timer = &mut s.timer;
     unsafe {
         if want && !s.running {
@@ -137,65 +236,75 @@ fn update_timer(s: &mut State) {
     }
 }
 
-struct Pending {
-    n: usize,
-    ev: [(u8, u16, u8); MAX_MONITORS * 2],
+/// Timer thread (300-byte stack!), every 100 ms: move to our own timer
+/// stack right away.
+extern "C" fn on_sample(arg: u32) {
+    unsafe { crate::stack::run_timer(arg, on_sample_big_stack) };
 }
 
-/// Timer thread, every 100 ms.
-extern "C" fn on_sample(_arg: u32) {
-    let mut out = Pending { n: 0, ev: [(0, 0, 0); MAX_MONITORS * 2] };
-    locked(|s| {
-        s.samples = s.samples.wrapping_add(1);
-        for m in s.mon.iter_mut().filter(|m| m.active) {
-            let handle = m.handle;
-            let mut push = |st: u8, rssi: u8| {
-                if out.n < out.ev.len() {
-                    out.ev[out.n] = (st, handle, rssi);
-                    out.n += 1;
-                }
-            };
-            let v = match rom::acl_rssi(m.handle) {
-                Rssi::Dbm(v) => v,
-                Rssi::NotAvailable => continue,
-                Rssi::NoConnection => {
-                    // connection gone: report and stop monitoring it
-                    push(ERR_UNKNOWN_CONNECTION, RSSI_UNAVAILABLE);
-                    m.active = false;
-                    continue;
-                }
-            };
-            if v >= m.high {
-                m.below_for = 0;
-                if m.last != Last::High {
-                    m.last = Last::High;
-                    push(0, v as u8);
-                }
-            } else if v <= m.low {
-                m.below_for = m.below_for.saturating_add(1);
-                if m.below_for >= m.low_samples && m.last != Last::Low {
-                    m.last = Last::Low;
-                    push(0, v as u8);
-                }
-            } else {
-                m.below_for = 0;
+extern "C" fn on_sample_big_stack(_arg: u32) {
+    run_private(0, sample_body);
+}
+
+/// Private stack, IRQs off.
+extern "C" fn sample_body(_arg: u32) {
+    let s = unsafe { &mut *STATE.0.get() };
+    s.samples = s.samples.wrapping_add(1);
+    s.adv.on_tick(&mut s.dev_q, &mut s.rep_q);
+    for m in s.mon.iter_mut().filter(|m| m.active) {
+        let handle = m.handle;
+        let out = &mut s.out;
+        let mut push = |status: u8, rssi: u8| out.push(Msg::Rssi { status, handle, rssi });
+        let v = match rom::conn_rssi(m.handle).0 {
+            Rssi::Dbm(v) => v,
+            Rssi::NotAvailable => continue,
+            Rssi::NoConnection => {
+                // connection gone: report and stop monitoring it
+                push(ERR_UNKNOWN_CONNECTION, RSSI_UNAVAILABLE);
+                m.active = false;
+                continue;
             }
-            if m.period != 0 && m.period != 0xFF {
-                m.sum += v as i32;
-                m.count += 1;
-                if m.count >= m.period {
-                    let avg = m.sum / m.count as i32;
-                    m.sum = 0;
-                    m.count = 0;
-                    push(0, avg as i8 as u8);
-                }
+        };
+        if v >= m.high {
+            m.below_for = 0;
+            if m.last != Last::High {
+                m.last = Last::High;
+                push(0, v as u8);
+            }
+        } else if v <= m.low {
+            m.below_for = m.below_for.saturating_add(1);
+            if m.below_for >= m.low_samples && m.last != Last::Low {
+                m.last = Last::Low;
+                push(0, v as u8);
+            }
+        } else {
+            m.below_for = 0;
+        }
+        if m.period != 0 && m.period != 0xFF {
+            m.sum += v as i32;
+            m.count += 1;
+            if m.count >= m.period {
+                let avg = m.sum / m.count as i32;
+                m.sum = 0;
+                m.count = 0;
+                push(0, avg as i8 as u8);
             }
         }
-        update_timer(s);
-    });
-    for &(status, h, rssi) in &out.ev[..out.n] {
-        send_rssi_event(status, h, rssi);
     }
+    collect_adv(s);
+    update_timer(s);
+}
+
+fn send_device_event(e: &DeviceEvent) {
+    let mut p = [0u8; 16];
+    let n = EVENT_PREFIX.len();
+    p[..n].copy_from_slice(EVENT_PREFIX);
+    p[n] = MS_EVENT_LE_MONITOR_DEVICE;
+    p[n + 1] = e.kind;
+    p[n + 2..n + 8].copy_from_slice(&e.addr);
+    p[n + 8] = e.handle;
+    p[n + 9] = e.state;
+    rom::send_event(0xFF, &p[..n + 10]);
 }
 
 fn send_rssi_event(status: u8, handle: u16, rssi: u8) {
@@ -208,6 +317,45 @@ fn send_rssi_event(status: u8, handle: u16, rssi: u8) {
     rom::send_event(0xFF, &p[..n + tail.len()]);
 }
 
+/// Advertising-report batch about to be turned into an HCI LE Advertising
+/// Report event by ROM 0x46E80: `[0]` count, `[3..7]` (unaligned) pointer to
+/// `count` 41-byte records. Runs every record through the monitors, drops
+/// the ones the host must not see and compacts the batch.
+pub fn filter_adv_batch(batch: *mut u8) {
+    // cheap check first: nothing configured -> ROM behaviour
+    if !locked(|s| s.adv.active() || s.adv.filter_enabled()) {
+        return;
+    }
+    run_private(batch as u32, filter_body);
+}
+
+/// Private stack, IRQs off.
+extern "C" fn filter_body(batch: u32) {
+    let s = unsafe { &mut *STATE.0.get() };
+    let batch = batch as *mut u8;
+    unsafe {
+        let n = batch.read_volatile() as usize;
+        let recs = (batch.add(3) as *const u32).read_unaligned() as *mut u8;
+        if recs.is_null() {
+            return;
+        }
+        let mut kept = 0usize;
+        for i in 0..n {
+            let src = recs.add(i * advmon::REC);
+            let rec = &*(src as *const Record);
+            if s.adv.report(rec, &mut s.dev_q) {
+                if kept != i {
+                    core::ptr::copy(src, recs.add(kept * advmon::REC), advmon::REC);
+                }
+                kept += 1;
+            }
+        }
+        batch.write_volatile(kept as u8);
+    }
+    collect_adv(s);
+    update_timer(s);
+}
+
 fn monitor_rssi(p: &[u8]) -> u8 {
     // sub, handle(2), high, low, low_time_interval, sampling_period
     if p.len() != 7 {
@@ -218,8 +366,13 @@ fn monitor_rssi(p: &[u8]) -> u8 {
     if interval == 0 || interval > 0x3C || low > high {
         return err::INVALID_PARAMS;
     }
-    if let Rssi::NoConnection = rom::acl_rssi(handle) {
+    let (r, le) = rom::conn_rssi(handle);
+    if let Rssi::NoConnection = r {
         return ERR_UNKNOWN_CONNECTION;
+    }
+    // LE thresholds are limited to -127..=20 dBm
+    if le && (high > 20 || low < -127) {
+        return err::INVALID_PARAMS;
     }
     locked(|s| {
         if s.mon.iter().any(|m| m.active && m.handle == handle) {
@@ -274,6 +427,34 @@ pub unsafe extern "C" fn handle(resp: *mut u8, cmd: *const u8) {
             resp.complete(0, &r[..10 + EVENT_PREFIX.len()]);
         }
         SUB_MONITOR_RSSI => resp.complete(monitor_rssi(p), &[sub]),
+        SUB_LE_MONITOR_ADV => {
+            let (st, h) = locked(|s| {
+                let r = s.adv.add(p);
+                update_timer(s);
+                r
+            });
+            if st == 0 {
+                resp.complete(0, &[sub, h]);
+            } else {
+                resp.complete(st, &[sub]);
+            }
+        }
+        SUB_LE_CANCEL_MONITOR_ADV => {
+            let st = if p.len() != 2 {
+                err::INVALID_PARAMS
+            } else {
+                locked(|s| {
+                    let r = s.adv.cancel(p[1]);
+                    update_timer(s);
+                    r
+                })
+            };
+            resp.complete(st, &[sub]);
+        }
+        SUB_LE_SET_ADV_FILTER_ENABLE => {
+            let st = if p.len() != 2 { err::INVALID_PARAMS } else { locked(|s| s.adv.set_filter(p[1])) };
+            resp.complete(st, &[sub]);
+        }
         SUB_CANCEL_MONITOR_RSSI => resp.complete(cancel_monitor_rssi(p), &[sub]),
         SUB_READ_ABSOLUTE_RSSI => {
             // params: sub, Connection_Handle (2)

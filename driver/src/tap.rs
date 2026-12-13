@@ -34,9 +34,11 @@ use crate::wdm::{self, UString};
 /// access is restricted by the device's security descriptor instead.
 pub const IOCTL_BCBTUMS_HCI_COMMAND: u32 = 0x0022_2000;
 /// CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS):
-/// returns (and clears) the vendor events (code 0xFF) carrying our MSFT
-/// event prefix seen since the last call, as concatenated HCI events. They
-/// are copied, not hidden: BTHUSB still receives them.
+/// returns (and clears) the Microsoft-extension traffic seen since the last
+/// call: entries `[0x01][HCI command]` for MSFT commands BTHUSB sends
+/// (opcode 0xFD78) and `[0x04][HCI event]` for their Command Complete and
+/// for vendor events with our MSFT prefix. Copies only; BTHUSB still gets
+/// everything.
 pub const IOCTL_BCBTUMS_READ_EVENTS: u32 = 0x0022_2004;
 /// MSFT event prefix of chipfw (msft::EVENT_PREFIX): 0xFF, len, 'b', 'R', ...
 const MSFT_PREFIX: [u8; 2] = [0x62, 0x52];
@@ -101,7 +103,8 @@ static RESULT: Global<[u8; 258]> = Global::new([0; 258]);
 /// Captured MSFT events (drop when full).
 static LOG_LOCK: Global<KSPIN_LOCK> = Global::new(0);
 static LOG_LEN: AtomicU32 = AtomicU32::new(0);
-static LOG: Global<[u8; 1024]> = Global::new([0; 1024]);
+const LOG_SIZE: usize = 4096;
+static LOG: Global<[u8; LOG_SIZE]> = Global::new([0; LOG_SIZE]);
 static DONE_EVENT: Global<KEVENT> = Global::new(unsafe { core::mem::zeroed() });
 
 pub unsafe fn init() {
@@ -283,6 +286,9 @@ pub unsafe fn dispatch_internal(lower: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
         let p = &(*st).Parameters.DeviceIoControl;
         if p.IoControlCode == IOCTL_INTERNAL_USB_SUBMIT_URB {
             let urb = (*st).Parameters.Others.Argument1 as *mut URB;
+            if !urb.is_null() && (*urb).__bindgen_anon_1.UrbHeader.Function as u32 == URB_FUNCTION_CLASS_DEVICE {
+                log_command(urb);
+            }
             if !urb.is_null() && wants(urb) {
                 wdm::copy_current_to_next(irp);
                 wdm::set_completion(irp, Some(on_urb_complete), urb as PVOID);
@@ -354,16 +360,40 @@ fn unlock_log(irql: KIRQL) {
 
 /// Append one captured event (runs in completion context, <= DISPATCH_LEVEL;
 /// the critical section is a short copy).
-fn log_event(ev: &[u8]) {
+fn log_entry(kind: u8, data: &[u8]) {
     let irql = lock_log();
     let used = LOG_LEN.load(Ordering::Relaxed) as usize;
-    if used + ev.len() <= 1024 {
+    if used + 1 + data.len() <= LOG_SIZE {
         unsafe {
-            core::ptr::copy_nonoverlapping(ev.as_ptr(), LOG.get().cast::<u8>().add(used), ev.len());
+            let base = LOG.get().cast::<u8>().add(used);
+            base.write(kind);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), base.add(1), data.len());
         }
-        LOG_LEN.store((used + ev.len()) as u32, Ordering::Relaxed);
+        LOG_LEN.store((used + 1 + data.len()) as u32, Ordering::Relaxed);
     }
     unlock_log(irql);
+}
+
+/// MSFT command on its way down (class control request from BTHUSB).
+unsafe fn log_command(urb: *mut URB) {
+    unsafe {
+        let r = &(*urb).__bindgen_anon_1.UrbControlVendorClassRequest;
+        if r.TransferFlags & USBD_TRANSFER_DIRECTION_IN != 0 {
+            return;
+        }
+        let n = r.TransferBufferLength as usize;
+        if n < 3 {
+            return;
+        }
+        let buf = transfer_buffer(r.TransferBuffer, r.TransferBufferMDL);
+        if buf.is_null() {
+            return;
+        }
+        let c = core::slice::from_raw_parts(buf, n);
+        if c[0] == 0x78 && c[1] == 0xFD {
+            log_entry(0x01, &c[..n.min(3 + c[2] as usize)]);
+        }
+    }
 }
 
 /// Called at PASSIVE_LEVEL from the IOCTL path.
@@ -400,8 +430,11 @@ unsafe fn inspect_event(urb: *mut URB) {
         }
         let ev = core::slice::from_raw_parts_mut(buf, n);
         if ev[0] == 0xFF && ev[2..4] == MSFT_PREFIX {
-            log_event(&ev[..n.min(2 + ev[1] as usize)]);
+            log_entry(0x04, &ev[..n.min(2 + ev[1] as usize)]);
             return;
+        }
+        if ev[0] == EVT_COMMAND_COMPLETE && n >= 6 && ev[3] == 0x78 && ev[4] == 0xFD {
+            log_entry(0x04, &ev[..n.min(2 + ev[1] as usize)]);
         }
         if STATE.load(Ordering::Acquire) != ARMED || n < 6 {
             return;

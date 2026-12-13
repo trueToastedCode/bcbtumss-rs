@@ -19,10 +19,12 @@
 //!   bcmtool live events                   MSFT vendor events (prefix "bR") seen since last call
 //!   bcmtool live monitor <h> <hi> <lo> <low_s> <period> [secs]
 //!                                         MSFT Monitor_Rssi, print RSSI events, cancel
+//!   bcmtool le-watch [secs]               Windows LE advertisement watcher (active), summary
 //!   bcmtool live wake <live args>         same, while an inquiry keeps an idle adapter awake
 //!
 //! For the other commands switch the adapter to WinUSB first: scripts\dev-winusb.ps1 (back: scripts\dev-driver.ps1).
 
+mod lewatch;
 mod live;
 
 use std::io::Write as _;
@@ -360,6 +362,9 @@ fn run(args: &[String]) -> Res<()> {
         return Err(include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| &l[3.min(l.len())..]).collect::<Vec<_>>().join("\n"));
     };
     let arg = |i: usize| args.get(i).copied().ok_or(format!("missing argument {i} for {cmd}"));
+    if cmd == "le-watch" {
+        return lewatch::run(args.get(1).map(|s| num(s)).transpose()?.unwrap_or(10) as u64);
+    }
     if cmd == "live" {
         return live::run(&args[1..]);
     }

@@ -59,6 +59,11 @@ LE features (encryption only), LE buffer 27x15, white list 32, LE supported stat
 | `0x2ABC6` / `0x2AADC` | `evt_alloc(code, n)` / `evt_send(buf)` | `[0]` code `[1]` n-2; 0x0E/0x0F/0x13/0xEF/0xFF bypass the event mask |
 | `0x4D424` / `0x4D43A` / `0x4D462` | `timer_init(t, cb, arg, reload)` / `timer_start(t, ticks)` / `timer_stop(t)` | delta list at `0x8CD2C`, ThreadX "System Timer Thread"; **1 tick = 12.5 ms** (measured: 10 × 100 ms samples per second) |
 | `0x4D778` / `0x4D78C` | IRQ disable / restore | Thumb→ARM veneers, nest |
+| `0x4D370` | creates the "System Timer Thread" | stack only **300 bytes** at `0x8CD30` → our timer callback switches to its own stack (`chipfw/src/stack.rs`) |
+| `0x45DC0` | `le_conn_by_handle(handle)` | 15 × 0xC0 at `0x89028`; `+0xBE` = link-layer index; LE handles 0x40..0x5F |
+| `0x49258` | `ll_rssi(index) -> i8` | LE RSSI as returned by HCI_Read_RSSI (`0x46BC2`) |
+| `0x46E80` | advertising-report batch → HCI LE Advertising Report | batch at `0x8C35D`: `[0]` count, `[3..7]` ptr to 41-byte records `[type, addr_type, addr6, len, data31, rssi]`; called from `0x47B48`, `0x47BCA`, `0x47DC8` (all hooked) |
+| `0x46E3C` | send LE meta event (checks LE meta mask) | |
 
 ## Microsoft HCI extension (opcode 0xFD78, event prefix "bR" = 62 52)
 
@@ -67,7 +72,14 @@ LE features (encryption only), LE buffer 27x15, white list 32, LE supported stat
 | 0x00 Read_Supported_Features | ✓ (features 0x01 from build 3006) |
 | 0x01 Monitor_Rssi / 0x02 Cancel_Monitor_Rssi | ✓ BR/EDR, 4 monitors, 100 ms sampling, high/low/periodic `RSSI_Event` |
 | 0x06 Read_Absolute_RSSI | ✓ (127 + 0x02 for unknown handle) |
-| LE RSSI / advertisement monitoring (0x02/0x04/0x08) | todo |
+| RSSI monitoring of LE connections (0x02) | ✓ code path (ROM LE RSSI); not yet tried with an LE connection |
+| 0x03 LE_Monitor_Advertisement v1 / 0x04 Cancel / 0x05 Set_Advertisement_Filter_Enable (0x04/0x08) | ✓ 30 monitors, 30 tracked devices, conditions pattern / UUID / IRK (software AES-128, `ah` test vector) / BD_ADDR, RSSI high/low/interval, sampling 0x00 / 1..0xFE (averaged reports) / 0xFF; `LE_Monitor_Device_Event` |
+
+What Windows does with it (captured with `bcmtool live events`, build 3009): at start
+Read_Supported_Features, then **Set_Advertisement_Filter_Enable(1) with no monitors** (background: no
+advertising reports wanted). An app's unfiltered `BluetoothLEAdvertisementWatcher` makes Windows send
+Enable(0) for the duration of the scan and Enable(1) afterwards; `bcmtool le-watch` sees the nearby
+advertisers normally. Logic unit-tested on the host: `chipfw/host-tests/advmon_host.rs`.
 
 Broadcom 1780 reports features 0x0F with a 1-byte prefix 0x6B.
 
@@ -80,7 +92,7 @@ every 1.0 s for period 10, one high event at hi=−60, one low event after 2 s a
   Bose QC Ultra and A2DP music work under Windows with bcbtums_rs.
 - [x] Rust `no_std` Thumb patch toolchain + first own patches (FCF0 firmware info, build 3002)
 - [x] Microsoft HCI extension: Read_Supported_Features (3003), BR/EDR RSSI feature 0x01 (3004–3006)
-- [ ] Microsoft HCI extension: LE RSSI + advertisement monitoring (0x02/0x04/0x08)
+- [x] Microsoft HCI extension: LE RSSI + advertisement monitoring (0x02/0x04/0x08) – features 0x0F like Broadcom (3007–3009)
 - [ ] Re-implement Broadcom's 14 direct instruction patches (no code)
 - [ ] Feature parity items: HCI version 7 / BT 4.1 features, LE Secure Connections, … (see re/patch_catalog.md)
 
@@ -92,7 +104,9 @@ every 1.0 s for period 10, one high event at hi=−60, one low event after 2 s a
   `scripts\fw-deploy.ps1 -Hex <file> [-Probe "F0 FC 00; ..."]` does all of that and prints the results.
 * Live, with Windows Bluetooth running (driver ≥ 0.1.6, elevated): `bcmtool live <hex>` sends one
   HCI command through the driver's tap (answer hidden from BTHUSB), `live conns`, `live rssi`,
-  `live monitor <h> <hi> <lo> <low_s> <period> [secs]`, `live events`. If the adapter is idle
+  `live monitor <h> <hi> <lo> <low_s> <period> [secs]`, `live events` (all MSFT commands from
+  Windows, their answers and our vendor events), `live F1 FC 00` (advertisement monitor stats),
+  `le-watch [secs]` (Windows LE advertisement watcher). If the adapter is idle
   (selective suspend, D2) prefix with `wake` (runs an inquiry to keep it in D0).
 * WinUSB mode (Bluetooth off): `scripts\dev-winusb.ps1`, then `bcmtool` (`version`, `read`, `dump`,
   `upload`, `hci`, `rom-reset`). Back with `scripts\dev-driver.ps1`.

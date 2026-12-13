@@ -110,7 +110,7 @@ impl Tap {
 
     /// Captured MSFT vendor events since the last call, split into events.
     pub fn events(&self) -> Result<Vec<Vec<u8>>, String> {
-        let mut out = vec![0u8; 1024];
+        let mut out = vec![0u8; 4096];
         let mut n = 0u32;
         let ok = unsafe {
             DeviceIoControl(
@@ -127,10 +127,15 @@ impl Tap {
         if ok == 0 {
             return Err(format!("DeviceIoControl: {}", std::io::Error::last_os_error()));
         }
+        // entries: [0x01][command] / [0x04][event]
         let mut v = Vec::new();
         let mut d = &out[..n as usize];
-        while d.len() >= 2 {
-            let l = (2 + d[1] as usize).min(d.len());
+        while d.len() >= 3 {
+            let l = match d[0] {
+                0x01 if d.len() >= 4 => 1 + 3 + d[3] as usize,
+                _ => 1 + 2 + d[2] as usize,
+            }
+            .min(d.len());
             v.push(d[..l].to_vec());
             d = &d[l..];
         }
@@ -237,11 +242,35 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Pretty-print a captured MSFT event (FF len 'b' 'R' code ...).
-fn describe(e: &[u8]) -> String {
+/// Pretty-print a captured entry ([0x01] command / [0x04] event).
+fn describe(x: &[u8]) -> String {
+    let (kind, e) = (x[0], &x[1..]);
+    if kind == 0x01 {
+        let sub = e.get(3).copied().unwrap_or(0xFF);
+        let name = match sub {
+            0 => "Read_Supported_Features",
+            1 => "Monitor_Rssi",
+            2 => "Cancel_Monitor_Rssi",
+            3 => "LE_Monitor_Advertisement",
+            4 => "LE_Cancel_Monitor_Advertisement",
+            5 => "LE_Set_Advertisement_Filter_Enable",
+            6 => "Read_Absolute_RSSI",
+            _ => "?",
+        };
+        return format!("host -> {name:<34} {}", crate::hex(e));
+    }
+    if e.first() == Some(&0x0E) {
+        return format!("ctrl -> Command Complete              {}", crate::hex(e));
+    }
     if e.len() >= 9 && e[4] == 0x01 {
         let h = u16::from_le_bytes([e[6], e[7]]);
-        return format!("RSSI_Event status {:02X} handle {h:#05x} rssi {} dBm   [{}]", e[5], e[8] as i8, crate::hex(e));
+        return format!("ctrl -> RSSI_Event status {:02X} handle {h:#05x} rssi {} dBm   [{}]", e[5], e[8] as i8, crate::hex(e));
     }
-    crate::hex(e)
+    if e.len() >= 14 && e[4] == 0x02 {
+        return format!(
+            "ctrl -> LE_Monitor_Device_Event handle {} state {} addr {:02X}{:02X}{:02X}{:02X}{:02X}{:02X} type {}",
+            e[12], e[13], e[11], e[10], e[9], e[8], e[7], e[6], e[5]
+        );
+    }
+    format!("ctrl -> {}", crate::hex(e))
 }

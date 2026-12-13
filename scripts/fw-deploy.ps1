@@ -18,6 +18,12 @@ Set-ItemProperty $dp PatchRamRomReset 1 -Type DWord
 if ($Probe) { Set-ItemProperty $dp PatchRamProbe $Probe } else { Remove-ItemProperty $dp PatchRamProbe -ErrorAction SilentlyContinue }
 Remove-ItemProperty $dp PatchRamResult, PatchRamBuild, PatchRamProbeResult -ErrorAction SilentlyContinue
 & (Join-Path $PSScriptRoot 'dev-driver.ps1') -HardwareId $HardwareId | Out-Null
+# dev-driver.ps1 only restarts the device when the driver package changed;
+# always restart so the new firmware is loaded from a clean ROM.
+Start-Sleep 2
+if ($null -eq (Get-ItemProperty $dp -Name PatchRamResult -ErrorAction SilentlyContinue)) {
+    pnputil /restart-device "$($dev.InstanceId)" | Out-Null
+}
 $want = [int]($name -replace '.*\.(\d+)\.hex$', '$1')
 for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep 2
