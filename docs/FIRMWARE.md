@@ -24,6 +24,29 @@ Config TLVs at `0x90000`: `[tag:u8][len:u16][data]`, end tag `0xFE`. Tag `0x08` 
 Tag `0x0B` = init hook (pointer into code). `0x41` device name, `0x69` build. Everything else is
 hardware/RF configuration and is taken from the user's Broadcom file at build time (`bcmfw build --hw`).
 
+## Behavioural diff (bcmtool probe, 31 read-only HCI queries)
+
+Run from clean ROM each time (cmtool rom-reset, upload, probe). Differences only:
+
+| Query | ROM only | Broadcom 1780 | ours 3001 |
+|---|---|---|---|
+| Read_Local_Version: HCI/LMP version | 6 | **7 (BT 4.1)** | 6 |
+| Read_Local_Version: HCI revision | 0x1000 | 0x16F4 | 0x1BB9 |
+| Supported_Commands octet 22 | 0x00 | **0x04** | 0x00 |
+| Read_Local_Name | BCM20702A | Broadcom Bluetooth Device | bcbtums-rs open firmware |
+| LE_Read_Adv_Channel_TX_Power | 4 dBm | 9 dBm | 9 dBm |
+| FC79 build | 0 | 1780 | 3001 |
+
+Everything else is identical: LMP features/extended features, buffer sizes, BD_ADDR, voice setting,
+LE features (encryption only), LE buffer 27x15, white list 32, LE supported states FF FF FF 1F.
+
+* Octet 22 mask 0x04 = Set_Event_Mask_Page_2. **Broadcom 1780 advertises it but answers 0x0C63
+  with status 0x01 (Unknown Command)** - same as ROM. A false claim, not a feature to copy.
+* So the visible delta of Broadcom's patch is the 4.1 version claim; the 118 patches are otherwise
+  internal fixes (not observable with read-only queries) -> need targeted RE + functional tests.
+* The RF/config tables (taken from the user's file) are what change TX power etc. vs. plain ROM.
+* Windows' BTHUSB event 34 (missing LE peripheral state) appears with both firmwares - not a regression.
+
 ## Milestones
 
 - [x] **Baseline (2026-12-13):** ROM + our config only (no patches/hooks/code) – pairing with
