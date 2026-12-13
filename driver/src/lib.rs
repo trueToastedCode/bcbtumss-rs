@@ -4,7 +4,9 @@
 //! and the USB hub PDO of a Broadcom BCM20702 controller. When the device
 //! starts it downloads the patchram file named by the `RAMPatchFileName`
 //! device-registry value (just like bcbtums), then lets the start IRP complete
-//! so BTHUSB comes up on the patched firmware. All other IRPs pass through.
+//! so BTHUSB comes up on the patched firmware. All other IRPs pass through,
+//! except that a development tap (`tap.rs`, `\\.\bcbtums_rs`) can inject
+//! HCI commands at runtime.
 
 #![no_std]
 
@@ -21,6 +23,7 @@ use wdk_alloc::WdkAllocator;
 static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 
 mod firmware;
+mod tap;
 mod usb;
 mod wdm;
 
@@ -53,6 +56,8 @@ pub unsafe extern "system" fn driver_entry(
     }
     driver.MajorFunction[IRP_MJ_PNP as usize] = Some(dispatch_pnp);
     driver.MajorFunction[IRP_MJ_POWER as usize] = Some(dispatch_power);
+    driver.MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL as usize] = Some(dispatch_internal);
+    unsafe { tap::init() };
     unsafe {
         (*driver.DriverExtension).AddDevice = Some(add_device);
     }
@@ -94,6 +99,7 @@ unsafe extern "C" fn add_device(driver: PDRIVER_OBJECT, pdo: PDEVICE_OBJECT) -> 
         (*fido).DeviceType = (*lower).DeviceType;
         (*fido).Characteristics = (*lower).Characteristics;
         (*fido).Flags &= !DO_DEVICE_INITIALIZING;
+        tap::attach(driver, lower);
         println!("bcbtums_rs: attached filter above PDO {:p}", pdo);
         STATUS_SUCCESS
     }
@@ -101,13 +107,29 @@ unsafe extern "C" fn add_device(driver: PDRIVER_OBJECT, pdo: PDEVICE_OBJECT) -> 
 
 unsafe extern "C" fn dispatch_passthrough(dev: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
+        if tap::is_control(dev) {
+            return tap::dispatch_control(irp);
+        }
         wdm::skip_current(irp);
         IofCallDriver(ext(dev).lower, irp)
     }
 }
 
+unsafe extern "C" fn dispatch_internal(dev: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
+    unsafe {
+        if tap::is_control(dev) {
+            return tap::dispatch_control(irp);
+        }
+        tap::dispatch_internal(ext(dev).lower, irp)
+    }
+}
+
 unsafe extern "C" fn dispatch_power(dev: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
+        if tap::is_control(dev) {
+            return wdm::complete(irp, STATUS_SUCCESS);
+        }
+        tap::observe_power(irp);
         wdm::skip_current(irp);
         PoCallDriver(ext(dev).lower, irp)
     }
@@ -139,6 +161,9 @@ unsafe fn forward_and_wait(lower: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
 
 unsafe extern "C" fn dispatch_pnp(dev: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
     unsafe {
+        if tap::is_control(dev) {
+            return wdm::complete(irp, STATUS_NOT_SUPPORTED);
+        }
         let e = ext(dev);
         let minor = (*wdm::current_stack(irp)).MinorFunction as u32;
         match minor {
@@ -154,6 +179,7 @@ unsafe extern "C" fn dispatch_pnp(dev: PDEVICE_OBJECT, irp: PIRP) -> NTSTATUS {
                 wdm::complete(irp, s)
             }
             IRP_MN_REMOVE_DEVICE => {
+                tap::detach();
                 wdm::skip_current(irp);
                 let s = IofCallDriver(e.lower, irp);
                 let lower = e.lower;
