@@ -86,6 +86,29 @@ Broadcom 1780 reports features 0x0F with a 1-byte prefix 0x6B.
 Verified on hardware with QC Ultra connected (handle 0x00C): absolute RSSI −55 dBm, periodic events
 every 1.0 s for period 10, one high event at hi=−60, one low event after 2 s at lo=−40, errors 0x02 / 0x12.
 
+## Real-use comparison with Broadcom 1780 (2026-12-14)
+
+`scripts\hci-scenario.ps1` loads a firmware from clean ROM and records every HCI command/event
+(driver tap, `bcmtool live record`) while the QC Ultra is connected, A2DP streams (silence,
+`bcmtool audio-test render`) and the HFP microphone is opened (`audio-test capture`). Logs in
+`fw-out\hci\` (not committed).
+
+| | Broadcom 1780 | ours 3009 |
+|---|---|---|
+| HCI sequence (sniff/unsniff, link policy, eSCO setup, disconnect) | — | identical commands, parameters and events |
+| eSCO (HFP, mSBC) | air mode 3, Tesco 12, window 4, 60/60 bytes | same |
+| HFP capture, 6 s | 84.9 % frames, 55 discontinuities | 84.9 % frames, 55 discontinuities |
+| HFP capture, 8 s (repeated) | 70–74 discontinuities | 74–81 discontinuities |
+| A2DP render | no discontinuities | no discontinuities |
+
+The discontinuities are a property of the mSBC path in Windows, not of the firmware. In this usage the
+two firmwares are indistinguishable at the HCI level; Broadcom's remaining 118 ROM patches are not
+visible here (this PC uses Ethernet, so WiFi/BT coexistence is not exercised).
+
+Decision: **no HCI/LMP 4.1 version claim**. Broadcom's 4.1 claim comes with no 4.1 features (LE states,
+LE features and supported commands are those of the 4.0 ROM, octet 22 even claims a command it
+rejects), and nothing in Windows' behaviour above depends on it.
+
 ## Milestones
 
 - [x] **Baseline (2026-12-13):** ROM + our config only (no patches/hooks/code) – pairing with

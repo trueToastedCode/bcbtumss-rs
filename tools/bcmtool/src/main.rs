@@ -16,14 +16,18 @@
 //!   bcmtool live <hexbytes>               send one HCI command, print the answering event
 //!   bcmtool live conns                    list live ACL connection handles
 //!   bcmtool live rssi [handle]            HCI_Read_RSSI vs MSFT Read_Absolute_RSSI
+//!   bcmtool live record <file> <secs>     log every HCI command/event (timestamped) to a file
 //!   bcmtool live events                   MSFT vendor events (prefix "bR") seen since last call
 //!   bcmtool live monitor <h> <hi> <lo> <low_s> <period> [secs]
 //!                                         MSFT Monitor_Rssi, print RSSI events, cancel
+//!   bcmtool audio-test <capture|render> [name] [secs]
+//!                                         WASAPI stream test (HFP capture / A2DP render)
 //!   bcmtool le-watch [secs]               Windows LE advertisement watcher (active), summary
 //!   bcmtool live wake <live args>         same, while an inquiry keeps an idle adapter awake
 //!
 //! For the other commands switch the adapter to WinUSB first: scripts\dev-winusb.ps1 (back: scripts\dev-driver.ps1).
 
+mod audio;
 mod lewatch;
 mod live;
 
@@ -362,6 +366,9 @@ fn run(args: &[String]) -> Res<()> {
         return Err(include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| &l[3.min(l.len())..]).collect::<Vec<_>>().join("\n"));
     };
     let arg = |i: usize| args.get(i).copied().ok_or(format!("missing argument {i} for {cmd}"));
+    if cmd == "audio-test" {
+        return audio::run(&args[1..]);
+    }
     if cmd == "le-watch" {
         return lewatch::run(args.get(1).map(|s| num(s)).transpose()?.unwrap_or(10) as u64);
     }

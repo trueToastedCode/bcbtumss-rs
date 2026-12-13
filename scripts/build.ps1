@@ -55,7 +55,7 @@ if (Test-Path $pdb) { Copy-Item $pdb (Join-Path $out 'bcbtums_rs.pdb') }
 Copy-Item $fw $out
 $ver = (Select-String -Path (Join-Path $src 'driver\Cargo.toml') -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
 Copy-Item (Join-Path $src 'driver\bcbtums_rs.inx') (Join-Path $out 'bcbtums_rs.inf')
-Run "$kit\x64\stampinf.exe" @('-f', (Join-Path $out 'bcbtums_rs.inf'), '-d', '*', '-a', 'amd64', '-v', "$ver.0")
+Run "$kit\x64\stampinf.exe" @('-f', (Join-Path $out 'bcbtums_rs.inf'), '-d', ((Get-Date).ToUniversalTime().ToString('MM/dd/yyyy', [Globalization.CultureInfo]::InvariantCulture)), '-a', 'amd64', '-v', "$ver.0")
 
 Step 'InfVerif (informational)'
 $iv = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' -Recurse -Filter infverif.exe -ErrorAction SilentlyContinue | Where-Object FullName -like '*x64*' | Select-Object -First 1

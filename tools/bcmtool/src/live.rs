@@ -8,6 +8,7 @@ use std::os::windows::io::AsRawHandle;
 
 const IOCTL_BCBTUMS_HCI_COMMAND: u32 = 0x0022_2000;
 const IOCTL_BCBTUMS_READ_EVENTS: u32 = 0x0022_2004;
+const IOCTL_BCBTUMS_SET_LOG_ALL: u32 = 0x0022_2008;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -110,7 +111,7 @@ impl Tap {
 
     /// Captured MSFT vendor events since the last call, split into events.
     pub fn events(&self) -> Result<Vec<Vec<u8>>, String> {
-        let mut out = vec![0u8; 4096];
+        let mut out = vec![0u8; 65536];
         let mut n = 0u32;
         let ok = unsafe {
             DeviceIoControl(
@@ -127,19 +128,52 @@ impl Tap {
         if ok == 0 {
             return Err(format!("DeviceIoControl: {}", std::io::Error::last_os_error()));
         }
-        // entries: [0x01][command] / [0x04][event]
-        let mut v = Vec::new();
-        let mut d = &out[..n as usize];
-        while d.len() >= 3 {
-            let l = match d[0] {
-                0x01 if d.len() >= 4 => 1 + 3 + d[3] as usize,
-                _ => 1 + 2 + d[2] as usize,
-            }
-            .min(d.len());
-            v.push(d[..l].to_vec());
-            d = &d[l..];
+        // entries: [kind][t: u32 ms][command (kind 1) | event (kind 4)]
+        // returned as [kind][payload]; timestamps via events_timed()
+        Ok(split_log(&out[..n as usize]).into_iter().map(|(_, e)| e).collect())
+    }
+
+    /// Like `events`, with the driver's timestamp (ms since boot).
+    pub fn events_timed(&self) -> Result<Vec<(u32, Vec<u8>)>, String> {
+        let mut out = vec![0u8; 65536];
+        let mut n = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.0.as_raw_handle() as _,
+                IOCTL_BCBTUMS_READ_EVENTS,
+                core::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut n,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("DeviceIoControl: {}", std::io::Error::last_os_error()));
         }
-        Ok(v)
+        Ok(split_log(&out[..n as usize]))
+    }
+
+    pub fn set_log_all(&self, on: bool) -> Result<(), String> {
+        let b = [on as u8];
+        let mut n = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.0.as_raw_handle() as _,
+                IOCTL_BCBTUMS_SET_LOG_ALL,
+                b.as_ptr(),
+                1,
+                core::ptr::null_mut(),
+                0,
+                &mut n,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("DeviceIoControl: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// Return parameters of a Command Complete (status first).
@@ -204,6 +238,11 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("record") => {
+            let file = args.get(1).ok_or("record <file> <secs>")?;
+            let secs = args.get(2).map(|s| crate::num(s)).transpose()?.unwrap_or(60) as u64;
+            record(&t, file, secs)
+        }
         Some("events") => {
             for e in t.events()? {
                 println!("{}", describe(&e));
@@ -238,8 +277,171 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             println!("{}", crate::hex(&ev));
             Ok(())
         }
-        None => Err("live: [wake] conns | rssi [handle] | events | monitor ... | <hex command>".into()),
+        None => Err("live: [wake] conns | rssi [handle] | events | record <file> <secs> | monitor ... | <hex command>".into()),
     }
+}
+
+fn split_log(mut d: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut v = Vec::new();
+    while d.len() >= 7 {
+        let t = u32::from_le_bytes([d[1], d[2], d[3], d[4]]);
+        let l = match d[0] {
+            0x01 if d.len() >= 8 => 5 + 3 + d[7] as usize,
+            _ => 5 + 2 + d[6] as usize,
+        }
+        .min(d.len());
+        let mut e = vec![d[0]];
+        e.extend_from_slice(&d[5..l]);
+        v.push((t, e));
+        d = &d[l..];
+    }
+    v
+}
+
+/// `live record <file> <secs>`: log every HCI command/event (except
+/// Number_Of_Completed_Packets) with timestamps into a text file.
+fn record(t: &Tap, file: &str, secs: u64) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(file).map_err(|e| format!("{file}: {e}"))?;
+    let _ = t.events_timed()?;
+    t.set_log_all(true)?;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut t0: Option<u32> = None;
+    let mut lines = 0;
+    let r = (|| -> Result<(), String> {
+        while std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            for (ts, e) in t.events_timed()? {
+                if e[0] == 0x04 && e.get(1) == Some(&0x13) {
+                    continue;
+                }
+                let base = *t0.get_or_insert(ts);
+                writeln!(f, "{:>8.3}  {}", (ts.wrapping_sub(base)) as f64 / 1000.0, decode(&e)).map_err(|e| e.to_string())?;
+                lines += 1;
+            }
+        }
+        Ok(())
+    })();
+    t.set_log_all(false)?;
+    r?;
+    println!("{lines} HCI lines written to {file}");
+    Ok(())
+}
+
+fn op_name(op: u16) -> &'static str {
+    match op {
+        0x0401 => "Inquiry",
+        0x0402 => "Inquiry_Cancel",
+        0x0405 => "Create_Connection",
+        0x0406 => "Disconnect",
+        0x0409 => "Accept_Connection_Request",
+        0x040B => "Link_Key_Request_Reply",
+        0x040C => "Link_Key_Request_Negative_Reply",
+        0x0411 => "Authentication_Requested",
+        0x0413 => "Set_Connection_Encryption",
+        0x0419 => "Remote_Name_Request",
+        0x041B => "Read_Remote_Supported_Features",
+        0x041C => "Read_Remote_Extended_Features",
+        0x041D => "Read_Remote_Version_Information",
+        0x0428 => "Setup_Synchronous_Connection",
+        0x0429 => "Accept_Synchronous_Connection_Request",
+        0x042B => "IO_Capability_Request_Reply",
+        0x042C => "User_Confirmation_Request_Reply",
+        0x0803 => "Sniff_Mode",
+        0x0804 => "Exit_Sniff_Mode",
+        0x0807 => "QoS_Setup",
+        0x0809 => "Role_Discovery",
+        0x080B => "Switch_Role",
+        0x080D => "Write_Link_Policy_Settings",
+        0x080F => "Write_Default_Link_Policy_Settings",
+        0x0811 => "Sniff_Subrating",
+        0x0C01 => "Set_Event_Mask",
+        0x0C03 => "Reset",
+        0x0C05 => "Set_Event_Filter",
+        0x0C08 => "Flush",
+        0x0C1A => "Write_Scan_Enable",
+        0x0C1C => "Write_Page_Scan_Activity",
+        0x0C1E => "Write_Inquiry_Scan_Activity",
+        0x0C24 => "Write_Class_Of_Device",
+        0x0C28 => "Write_Automatic_Flush_Timeout",
+        0x0C37 => "Write_Link_Supervision_Timeout",
+        0x0C52 => "Write_Extended_Inquiry_Response",
+        0x0C6D => "Write_LE_Host_Supported",
+        0x1001 => "Read_Local_Version",
+        0x1002 => "Read_Local_Supported_Commands",
+        0x1003 => "Read_Local_Supported_Features",
+        0x1005 => "Read_Buffer_Size",
+        0x1009 => "Read_BD_ADDR",
+        0x1405 => "Read_RSSI",
+        0x2001 => "LE_Set_Event_Mask",
+        0x200B => "LE_Set_Scan_Parameters",
+        0x200C => "LE_Set_Scan_Enable",
+        0xFD78 => "MSFT",
+        _ => "",
+    }
+}
+
+fn event_name(c: u8) -> &'static str {
+    match c {
+        0x01 => "Inquiry_Complete",
+        0x02 => "Inquiry_Result",
+        0x03 => "Connection_Complete",
+        0x04 => "Connection_Request",
+        0x05 => "Disconnection_Complete",
+        0x06 => "Authentication_Complete",
+        0x07 => "Remote_Name_Request_Complete",
+        0x08 => "Encryption_Change",
+        0x0B => "Read_Remote_Supported_Features_Complete",
+        0x0C => "Read_Remote_Version_Complete",
+        0x0D => "QoS_Setup_Complete",
+        0x0E => "Command_Complete",
+        0x0F => "Command_Status",
+        0x10 => "Hardware_Error",
+        0x12 => "Role_Change",
+        0x14 => "Mode_Change",
+        0x17 => "Link_Key_Request",
+        0x18 => "Link_Key_Notification",
+        0x1B => "Max_Slots_Change",
+        0x22 => "Inquiry_Result_With_RSSI",
+        0x23 => "Read_Remote_Extended_Features_Complete",
+        0x2C => "Synchronous_Connection_Complete",
+        0x2D => "Synchronous_Connection_Changed",
+        0x2E => "Sniff_Subrating",
+        0x2F => "Extended_Inquiry_Result",
+        0x30 => "Encryption_Key_Refresh_Complete",
+        0x31 => "IO_Capability_Request",
+        0x32 => "IO_Capability_Response",
+        0x33 => "User_Confirmation_Request",
+        0x36 => "Simple_Pairing_Complete",
+        0x38 => "Link_Supervision_Timeout_Changed",
+        0x3D => "Remote_Host_Supported_Features",
+        0x3E => "LE_Meta",
+        0xFF => "Vendor",
+        _ => "",
+    }
+}
+
+fn decode(x: &[u8]) -> String {
+    let (kind, e) = (x[0], &x[1..]);
+    if kind == 0x01 && e.len() >= 3 {
+        let op = u16::from_le_bytes([e[0], e[1]]);
+        return format!("CMD {:04X} {:<36} {}", op, op_name(op), crate::hex(&e[3..]));
+    }
+    if e.len() >= 2 {
+        let extra = match e[0] {
+            0x0E if e.len() >= 5 => {
+                let op = u16::from_le_bytes([e[3], e[4]]);
+                format!("{:04X} {}", op, op_name(op))
+            }
+            0x0F if e.len() >= 6 => {
+                let op = u16::from_le_bytes([e[4], e[5]]);
+                format!("{:04X} {} status {:02X}", op, op_name(op), e[2])
+            }
+            _ => String::new(),
+        };
+        return format!("EVT {:02X} {:<28} {:<40} {}", e[0], event_name(e[0]), extra, crate::hex(&e[2..]));
+    }
+    crate::hex(x)
 }
 
 /// Pretty-print a captured entry ([0x01] command / [0x04] event).

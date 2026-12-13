@@ -8,4 +8,4 @@ license.workspace = true
 [dependencies]
 bcm-patchram = { path = "../../crates/bcm-patchram", features = ["std"] }
 nusb = "0.2"
-windows = { version = "0.58", features = ["Devices_Bluetooth_Advertisement", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_WinRT"] }
+windows = { version = "0.58", features = ["Devices_Bluetooth_Advertisement", "Foundation", "Foundation_Collections", "Storage_Streams", "Win32_System_WinRT", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem", "Win32_Foundation", "Win32_System_Variant"] }
