@@ -109,6 +109,15 @@ Decision: **no HCI/LMP 4.1 version claim**. Broadcom's 4.1 claim comes with no 4
 LE features and supported commands are those of the 4.0 ROM, octet 22 even claims a command it
 rejects), and nothing in Windows' behaviour above depends on it.
 
+## ROM fixes (chipfw/src/fixes.rs)
+
+Re-implemented from our own analysis; one-word fixes use a patch slot holding the replacement
+instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw build --rom`).
+
+| Slot | ROM | What | Verified |
+|---|---|---|---|
+| word | `0x463A4` in `le_conn_params_valid` (`0x4638C`) | LE peripheral latency limit 500 → 499 (Core 4.0 Vol 2 Part E 7.8.12: 0x0000–0x01F3). Broadcom's slot 81 makes the same change. | build 3010: LE_Create_Connection with latency 0x1F4 → status 0x12 (3009/ROM: accepted); 0x1F3 still accepted |
+
 ## Milestones
 
 - [x] **Baseline (2026-12-13):** ROM + our config only (no patches/hooks/code) – pairing with

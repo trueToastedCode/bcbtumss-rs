@@ -1,5 +1,5 @@
 //! Minimal ELF32 little-endian reader for chipfw images: loadable segments and
-//! the `.bcbtums.hooks` table.
+//! the `.bcbtums.hooks` and `.bcbtums.words` tables.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
@@ -14,9 +14,19 @@ pub struct HookDecl {
     pub target: u32,
 }
 
+/// Direct replacement of one 4-byte-aligned ROM word (no code), e.g. a
+/// changed constant. `original` documents/verifies what is replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WordDecl {
+    pub rom_addr: u32,
+    pub original: [u8; 4],
+    pub value: [u8; 4],
+}
+
 pub struct Elf {
     pub segments: Vec<Segment>,
     pub hooks: Vec<HookDecl>,
+    pub words: Vec<WordDecl>,
     pub entry: u32,
 }
 
@@ -56,6 +66,10 @@ pub fn parse(b: &[u8]) -> Result<Elf, String> {
     let sh = |i: usize| shoff + i * shentsize;
     let stroff = u32_at(b, sh(shstrndx) + 16)? as usize;
     let mut hooks = Vec::new();
+    let mut words = Vec::new();
+    let bytes4 = |o: usize| -> Result<[u8; 4], String> {
+        b.get(o..o + 4).map(|s| s.try_into().unwrap()).ok_or_else(|| format!("ELF truncated at {o:#x}"))
+    };
     for i in 0..shnum {
         let s = sh(i);
         let name_off = stroff + u32_at(b, s)? as usize;
@@ -66,6 +80,12 @@ pub fn parse(b: &[u8]) -> Result<Elf, String> {
                 hooks.push(HookDecl { rom_addr: u32_at(b, off + k)?, target: u32_at(b, off + k + 4)? });
             }
         }
+        if &b[name_off..name_off + end] == b".bcbtums.words" {
+            let (off, size) = (u32_at(b, s + 16)? as usize, u32_at(b, s + 20)? as usize);
+            for k in (0..size).step_by(12) {
+                words.push(WordDecl { rom_addr: u32_at(b, off + k)?, original: bytes4(off + k + 4)?, value: bytes4(off + k + 8)? });
+            }
+        }
     }
-    Ok(Elf { segments, hooks, entry })
+    Ok(Elf { segments, hooks, words, entry })
 }

@@ -30,6 +30,8 @@ SECTIONS
 
   /* Hook table read by bcmfw (ROM address -> target), not loaded onto the chip. */
   .bcbtums.hooks 0 (INFO) : { KEEP(*(.bcbtums.hooks)) }
+  /* Direct ROM word replacements (rom_addr, original, value), not loaded. */
+  .bcbtums.words 0 (INFO) : { KEEP(*(.bcbtums.words)) }
 
   /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) *(.comment) }
 }

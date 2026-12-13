@@ -8,7 +8,10 @@
 //!       dropped, our build number (tag 0x69) and optional device name (0x41).
 //!       --elf adds our firmware: its loadable segments become RAM blobs and
 //!       every `.bcbtums.hooks` entry (rom_addr, target) becomes a patch slot
-//!       holding a Thumb `BL target` at rom_addr.
+//!       holding a Thumb `BL target` at rom_addr, and every `.bcbtums.words`
+//!       entry (rom_addr, original, value) a slot replacing that ROM word.
+//!       --rom <rom.bin> additionally checks that each replaced word still
+//!       holds `original` (i.e. the patch matches this ROM).
 //!       Name the output ..._<build>.hex so the driver's version check matches.
 
 use std::process::ExitCode;
@@ -102,6 +105,32 @@ fn build(args: &[String]) -> Result<(), String> {
                 .ok_or(format!("hook {:#x} -> {:#x}: BL out of range", h.rom_addr, h.target))?;
             entries.push(Entry::Patch(Patch { slot: slot as u8, rom_addr: h.rom_addr, insn, code_addr: 0, code: vec![] }));
             println!("  hook slot {slot:3}: ROM {:#07x} -> BL {:#07x}", h.rom_addr, h.target & !1);
+        }
+        let rom = match get("--rom") {
+            Some(p) => Some(std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?),
+            None => None,
+        };
+        let mut used: Vec<u32> = elf.hooks.iter().map(|h| h.rom_addr).collect();
+        for (i, w) in elf.words.iter().enumerate() {
+            let slot = elf.hooks.len() + i;
+            if w.rom_addr % 4 != 0 || w.rom_addr >= 0x0006_0000 || used.contains(&w.rom_addr) {
+                return Err(format!("word patch at {:#x}: must be a unique 4-byte aligned ROM address", w.rom_addr));
+            }
+            used.push(w.rom_addr);
+            if let Some(rom) = &rom {
+                let a = w.rom_addr as usize;
+                if rom.get(a..a + 4) != Some(&w.original[..]) {
+                    return Err(format!("word patch at {:#x}: ROM holds {:02x?}, expected {:02x?}", w.rom_addr, rom.get(a..a + 4), w.original));
+                }
+            }
+            entries.push(Entry::Patch(Patch { slot: slot as u8, rom_addr: w.rom_addr, insn: w.value, code_addr: 0, code: vec![] }));
+            println!(
+                "  word slot {slot:3}: ROM {:#07x} {:02x?} -> {:02x?}{}",
+                w.rom_addr,
+                w.original,
+                w.value,
+                if rom.is_some() { " (checked)" } else { "" }
+            );
         }
         let code: usize = elf.segments.iter().map(|s| s.data.len()).sum();
         println!("  code: {code} bytes in {} segment(s) from {elf_path}", elf.segments.len());
