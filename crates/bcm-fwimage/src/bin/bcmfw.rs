@@ -1,0 +1,105 @@
+//! bcmfw – inspect and build BCM20702A1 patchram images.
+//!
+//!   bcmfw info  <image.hex>
+//!       list config entries, patch slots and code blobs
+//!   bcmfw build --hw <broadcom.hex> --build <n> [--name <device name>] -o <out.hex>
+//!       our own image: hardware/RF config tables taken from the Broadcom
+//!       file, Broadcom's patches (tag 0x08), init hooks (0x0B) and code blobs
+//!       dropped, our build number (tag 0x69) and optional device name (0x41).
+//!       Name the output ..._<build>.hex so the driver's version check matches.
+
+use std::process::ExitCode;
+
+use bcm_fwimage::*;
+
+const TAG_INIT_HOOK: u8 = 0x0B;
+const TAG_BUILD: u8 = 0x69;
+
+fn usage() -> ExitCode {
+    eprintln!("{}", include_str!("bcmfw.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.get(4..).unwrap_or("")).collect::<Vec<_>>().join("\n"));
+    ExitCode::from(2)
+}
+
+fn info(path: &str) -> Result<(), String> {
+    let img = FwImage::parse_hex(&std::fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    println!("{path}");
+    println!("  device name : {:?}", img.device_name());
+    let build = img.entries.iter().find_map(|e| match e {
+        Entry::Config { tag: TAG_BUILD, data } if data.len() == 2 => Some(u16::from_le_bytes([data[0], data[1]])),
+        _ => None,
+    });
+    println!("  build (0x69): {build:?}");
+    let mut tags = std::collections::BTreeMap::<u8, usize>::new();
+    for e in &img.entries {
+        *tags.entry(e.tag()).or_default() += 1;
+    }
+    println!("  entries     : {} {:?}", img.entries.len(), tags.iter().map(|(t, n)| format!("{t:02X}x{n}")).collect::<Vec<_>>());
+    println!("  patches     : {}", img.patches().count());
+    println!("  blobs       : {} ({} bytes)", img.blobs.len(), img.blobs.iter().map(|b| b.data.len()).sum::<usize>());
+    println!("  config size : {} bytes", img.config_bytes().len());
+    Ok(())
+}
+
+fn build(args: &[String]) -> Result<(), String> {
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let hw = get("--hw").ok_or("--hw <broadcom.hex> required")?;
+    let out = get("-o").ok_or("-o <out.hex> required")?;
+    let build: u16 = get("--build").ok_or("--build <n> required")?.parse().map_err(|_| "bad --build")?;
+    if build == 0 || build > 0x0FFF {
+        return Err("--build must be 1..4095 (the controller reports only 12 bits; HCI revision = 0x1000 | build)".into());
+    }
+    let name = get("--name");
+    let src = FwImage::parse_hex(&std::fs::read(&hw).map_err(|e| format!("{hw}: {e}"))?).map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::new();
+    let (mut kept, mut dropped) = (0, 0);
+    for e in src.entries {
+        match &e {
+            Entry::Patch(_) => dropped += 1,
+            Entry::Config { tag: TAG_INIT_HOOK, .. } => dropped += 1,
+            Entry::Config { tag: TAG_END, .. } => {}
+            Entry::Config { tag: TAG_BUILD, .. } => {
+                entries.push(Entry::Config { tag: TAG_BUILD, data: build.to_le_bytes().to_vec() });
+                kept += 1;
+            }
+            Entry::Config { tag: TAG_DEVICE_NAME, data } => {
+                let data = match &name {
+                    Some(n) => {
+                        let mut d = n.as_bytes().to_vec();
+                        d.push(0);
+                        d
+                    }
+                    None => data.clone(),
+                };
+                entries.push(Entry::Config { tag: TAG_DEVICE_NAME, data });
+                kept += 1;
+            }
+            _ => {
+                entries.push(e);
+                kept += 1;
+            }
+        }
+    }
+    // (our own patches + blobs are appended here once they exist)
+    entries.push(Entry::Config { tag: TAG_END, data: vec![] });
+    let img = FwImage { entries, blobs: vec![] };
+    std::fs::write(&out, img.to_hex(0xF0)).map_err(|e| format!("{out}: {e}"))?;
+    println!("{out}: kept {kept} hw/config entries from {hw}, dropped {dropped} (patches/hooks), build {build}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(|s| s.as_str()) {
+        Some("info") if args.len() > 1 => info(&args[1]),
+        Some("build") => build(&args[1..]),
+        _ => return usage(),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

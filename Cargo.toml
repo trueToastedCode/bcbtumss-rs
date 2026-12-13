@@ -1,0 +1,28 @@
+# bcbtums-rs workspace
+#   crates/bcm-patchram  portable no_std core (host-testable)
+#   tools/patchram-cli   host CLI
+#   driver               WDM kernel driver - needs the WDK, build it with scripts\build.ps1
+#
+# `cargo test` / `cargo build` without -p only touch the default members, so the
+# host parts still build anywhere. windows-drivers-rs requires the driver to be
+# part of the top-level workspace (wdk-build/wdk-sys read its cargo metadata).
+[workspace]
+resolver = "2"
+members = ["crates/bcm-patchram", "crates/bcm-fwimage", "tools/patchram-cli", "tools/bcmtool", "driver"]
+default-members = ["crates/bcm-patchram", "crates/bcm-fwimage", "tools/patchram-cli", "tools/bcmtool"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+version = "0.1.0"
+
+[workspace.metadata.wdk.driver-model]
+driver-type = "WDM"
+
+# Kernel code must not unwind (cargo ignores this for test builds).
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true

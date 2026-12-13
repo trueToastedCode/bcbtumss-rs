@@ -1,0 +1,3 @@
+# Required by windows-drivers-rs: drivers must link the CRT statically.
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]

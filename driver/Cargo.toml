@@ -1,0 +1,25 @@
+[package]
+name = "bcbtums_rs"
+description = "Open-source Rust replacement for Broadcom's bcbtums.sys (BCM20702 patchram download lower filter)"
+version = "0.1.2"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata.wdk.driver-model]
+driver-type = "WDM"
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[build-dependencies]
+wdk-build = "0.5"
+
+[dependencies]
+bcm-patchram = { path = "../crates/bcm-patchram" }
+wdk = "0.4"
+wdk-alloc = "0.4"
+wdk-panic = "0.4"
+wdk-sys = { version = "0.5", features = ["usb"] }
+

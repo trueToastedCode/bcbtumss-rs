@@ -1,0 +1,9 @@
+[package]
+name = "bcm-fwimage"
+description = "Model of Broadcom BCM20702 patchram images: config TLVs, ROM patch slots, RAM code blobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bcm-patchram = { path = "../bcm-patchram", features = ["std"] }

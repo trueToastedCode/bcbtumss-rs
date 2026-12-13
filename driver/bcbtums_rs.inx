@@ -1,0 +1,75 @@
+;
+; bcbtums_rs.inf - open-source Rust replacement for Broadcom bcbtums.sys
+;
+; Installs Microsoft's BTHUSB as function driver (via bth.inf) with
+; bcbtums_rs.sys as lower filter that downloads the patchram on start.
+; Mirrors the [RAMUSB6417] sections of Broadcom's bcbtums.inf 12.0.1.1012.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %ProviderName%
+CatalogFile = bcbtums_rs.cat
+DriverVer   =
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+bcbtums_rs.sys = 1
+BCM20702A1_001.002.014.1502.1780.hex = 1
+
+[DestinationDirs]
+DefaultDestDir = 13          ; DriverStore; the driver loads the .hex from its own directory
+
+[Manufacturer]
+%ProviderName% = Models, NT$ARCH$.10.0...16299
+
+[Models.NT$ARCH$.10.0...16299]
+%BCM20702.DeviceDesc% = RAMUSB6417, USB\VID_0A5C&PID_6417
+
+;;;;;;;;;;;;;;;;;;;;;;;;;; RAMUSB6417 ;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+[RAMUSB6417.CopyList]
+bcbtums_rs.sys
+BCM20702A1_001.002.014.1502.1780.hex
+
+[RAMUSB6417.NT]
+Include      = bth.inf
+Needs        = BthUsb.NT
+FeatureScore = EE
+CopyFiles    = RAMUSB6417.CopyList
+
+[RAMUSB6417.NT.HW]
+AddReg = RAMUSB6417.NT.HW.Reg
+
+[RAMUSB6417.NT.HW.Reg]
+HKR,,LowerFilters,0x00010000,"bcbtums_rs"
+HKR,,RemoteWakeEnabled,0x00010001,1
+HKR,,DeviceRemoteWakeSupported,0x00010001,1
+HKR,,RAMPatchFileName,0x00000000,"BCM20702A1_001.002.014.1502.1780.hex"
+HKR,,VsMsftOpCode,0x00010001,0xfd78
+; Optional knobs read by bcbtums_rs (all default 0):
+;   UseCM3Workaround            - same meaning as in bcbtums
+;   PatchRamForce               - download even if the build already matches
+;   PatchRamWriteRamOverControl - send Write_RAM over EP0 instead of bulk OUT
+
+[RAMUSB6417.NT.Services]
+Needs      = BthUsb.NT.Services
+AddService = bcbtums_rs,,bcbtums_rs_Service_Inst
+
+[bcbtums_rs_Service_Inst]
+DisplayName   = %SvcDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\bcbtums_rs.sys
+
+[Strings]
+ProviderName         = "bcbtums-rs (open source)"
+DiskName             = "bcbtums-rs install disk"
+BCM20702.DeviceDesc  = "Broadcom 20702 Bluetooth 4.0 (bcbtums-rs)"
+SvcDesc              = "BCM20702 patchram download filter (Rust)"

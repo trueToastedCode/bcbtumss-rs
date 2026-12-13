@@ -1,0 +1,14 @@
+[package]
+name = "bcm-patchram"
+description = "Broadcom BCM20702 patchram (.hex) parser and HCI firmware download state machine (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+std = []
+
+[dependencies]
+
+

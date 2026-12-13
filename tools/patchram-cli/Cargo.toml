@@ -1,0 +1,8 @@
+[package]
+name = "patchram-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bcm-patchram = { path = "../../crates/bcm-patchram", features = ["std"] }

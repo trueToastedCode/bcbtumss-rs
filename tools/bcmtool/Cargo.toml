@@ -1,0 +1,11 @@
+[package]
+name = "bcmtool"
+description = "Talk to a BCM20702 bound to WinUSB: version, Read_RAM/ROM dump, patch upload, raw HCI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bcm-patchram = { path = "../../crates/bcm-patchram", features = ["std"] }
+bcm-fwimage = { path = "../../crates/bcm-fwimage" }
+nusb = "0.2"

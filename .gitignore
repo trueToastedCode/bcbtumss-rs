@@ -1,0 +1,18 @@
+# build output
+/target
+/out
+*.pdb
+/*.exe
+
+# local secrets / machine specific
+/certs
+
+# Broadcom-derived material - never commit
+#   firmware/  original .hex (copied from the user's driver package)
+#   fw-out/    our images, but they embed the RF/config tables from that .hex
+#   dumps/     ROM dumps and combined images
+#   re/        decompiled output, Ghidra project and logs
+/firmware
+/fw-out
+/dumps
+/re
