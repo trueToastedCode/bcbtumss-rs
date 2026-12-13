@@ -51,3 +51,100 @@ pub fn acl_rssi(handle: u16) -> Rssi {
         Rssi::Dbm(v)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Interrupt lock (ROM 0x4D778 / 0x4D78C, Thumb->ARM veneers around the CPSR
+// I/F bits): `let s = irq_disable(); ...; irq_restore(s);` Nests.
+// ---------------------------------------------------------------------------
+
+const IRQ_DISABLE: usize = 0x0004_D778 | 1;
+const IRQ_RESTORE: usize = 0x0004_D78C | 1;
+
+pub fn with_irqs_off<R>(f: impl FnOnce() -> R) -> R {
+    unsafe {
+        let disable: extern "C" fn() -> u32 = transmute(IRQ_DISABLE);
+        let restore: extern "C" fn(u32) = transmute(IRQ_RESTORE);
+        let s = disable();
+        let r = f();
+        restore(s);
+        r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Software timers (delta list at 0x8CD2C, serviced by the ThreadX
+// "System Timer Thread"). Timer block layout (we only need >= 0x14 bytes):
+//   +0x00 next (0 = not queued), +0x04 callback(arg), +0x08 arg,
+//   +0x0C remaining ticks (delta), +0x10 reload ticks (0 = one-shot)
+// One tick is 12.5 ms: the ROM converts microseconds with `us / 12500`
+// (e.g. inquiry length N x 1.28 s -> N x 1280000 / 12500 ticks).
+// Callbacks run in the timer thread.
+// ---------------------------------------------------------------------------
+
+const TIMER_INIT: usize = 0x0004_D424 | 1; // (timer, callback, arg, reload)
+const TIMER_START: usize = 0x0004_D43A | 1; // (timer, ticks) (re)arms
+const TIMER_STOP: usize = 0x0004_D462 | 1; // (timer)
+
+pub const TICK_US: u32 = 12_500;
+
+#[repr(C, align(4))]
+pub struct Timer(pub [u32; 8]);
+
+impl Timer {
+    pub const fn new() -> Self {
+        Timer([0; 8])
+    }
+}
+
+pub type TimerFn = extern "C" fn(arg: u32);
+
+pub unsafe fn timer_init(t: *mut Timer, f: TimerFn, arg: u32, reload_ticks: u32) {
+    unsafe {
+        let init: extern "C" fn(*mut Timer, TimerFn, u32, u32) = transmute(TIMER_INIT);
+        init(t, f, arg, reload_ticks)
+    }
+}
+
+pub unsafe fn timer_start(t: *mut Timer, ticks: u32) {
+    unsafe {
+        let start: extern "C" fn(*mut Timer, u32) = transmute(TIMER_START);
+        start(t, ticks)
+    }
+}
+
+pub unsafe fn timer_stop(t: *mut Timer) {
+    unsafe {
+        let stop: extern "C" fn(*mut Timer) = transmute(TIMER_STOP);
+        stop(t)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HCI events to the host.
+//   evt_alloc(code, n) (ROM 0x2ABC6): pool buffer of n+1 bytes,
+//       [0] = event code, [1] = n - 2 (parameter length); NULL when empty.
+//   evt_send(buf) (ROM 0x2AADC): appends the transport byte, applies the
+//       event mask (codes 0x0E/0x0F/0x13/0xEF/0xFF always pass), queues it
+//       for the host and frees the buffer.
+// ---------------------------------------------------------------------------
+
+const EVT_ALLOC: usize = 0x0002_ABC6 | 1;
+const EVT_SEND: usize = 0x0002_AADC | 1;
+
+/// Send HCI event `code` with parameters `params` (<= 64 bytes).
+pub fn send_event(code: u8, params: &[u8]) -> bool {
+    unsafe {
+        let alloc: extern "C" fn(u32, u32) -> *mut u8 = transmute(EVT_ALLOC);
+        let send: extern "C" fn(*mut u8) = transmute(EVT_SEND);
+        let n = params.len().min(64);
+        let b = alloc(code as u32, (n + 2) as u32);
+        if b.is_null() {
+            return false;
+        }
+        for (i, v) in params[..n].iter().enumerate() {
+            b.add(2 + i).write_volatile(*v);
+        }
+        send(b);
+        true
+    }
+}

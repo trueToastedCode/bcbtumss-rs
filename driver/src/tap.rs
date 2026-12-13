@@ -33,6 +33,13 @@ use crate::wdm::{self, UString};
 /// CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS);
 /// access is restricted by the device's security descriptor instead.
 pub const IOCTL_BCBTUMS_HCI_COMMAND: u32 = 0x0022_2000;
+/// CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS):
+/// returns (and clears) the vendor events (code 0xFF) carrying our MSFT
+/// event prefix seen since the last call, as concatenated HCI events. They
+/// are copied, not hidden: BTHUSB still receives them.
+pub const IOCTL_BCBTUMS_READ_EVENTS: u32 = 0x0022_2004;
+/// MSFT event prefix of chipfw (msft::EVENT_PREFIX): 0xFF, len, 'b', 'R', ...
+const MSFT_PREFIX: [u8; 2] = [0x62, 0x52];
 const IOCTL_INTERNAL_USB_SUBMIT_URB: u32 = 0x0022_0003;
 
 const DEVICE_NAME: &str = "\\Device\\bcbtums_rs";
@@ -91,6 +98,10 @@ static STATE: AtomicU32 = AtomicU32::new(IDLE);
 static OPCODE: AtomicU32 = AtomicU32::new(0);
 static RESULT_LEN: AtomicU32 = AtomicU32::new(0);
 static RESULT: Global<[u8; 258]> = Global::new([0; 258]);
+/// Captured MSFT events (drop when full).
+static LOG_LOCK: Global<KSPIN_LOCK> = Global::new(0);
+static LOG_LEN: AtomicU32 = AtomicU32::new(0);
+static LOG: Global<[u8; 1024]> = Global::new([0; 1024]);
 static DONE_EVENT: Global<KEVENT> = Global::new(unsafe { core::mem::zeroed() });
 
 pub unsafe fn init() {
@@ -181,7 +192,12 @@ pub unsafe fn dispatch_control(irp: PIRP) -> NTSTATUS {
             IRP_MJ_CREATE | IRP_MJ_CLOSE | IRP_MJ_CLEANUP => STATUS_SUCCESS,
             IRP_MJ_DEVICE_CONTROL => {
                 let p = &(*st).Parameters.DeviceIoControl;
-                if p.IoControlCode != IOCTL_BCBTUMS_HCI_COMMAND {
+                if p.IoControlCode == IOCTL_BCBTUMS_READ_EVENTS {
+                    let buf = (*irp).AssociatedIrp.SystemBuffer as *mut u8;
+                    let n = take_log(buf, p.OutputBufferLength as usize);
+                    (*irp).IoStatus.Information = n as u64;
+                    STATUS_SUCCESS
+                } else if p.IoControlCode != IOCTL_BCBTUMS_HCI_COMMAND {
                     STATUS_INVALID_DEVICE_REQUEST
                 } else {
                     let buf = (*irp).AssociatedIrp.SystemBuffer as *mut u8;
@@ -328,17 +344,54 @@ unsafe fn learn_pipes(urb: *mut URB) {
     }
 }
 
-unsafe fn inspect_event(urb: *mut URB) {
-    if STATE.load(Ordering::Acquire) != ARMED {
-        return;
+fn lock_log() -> KIRQL {
+    unsafe { KeAcquireSpinLockRaiseToDpc(LOG_LOCK.get()) }
+}
+
+fn unlock_log(irql: KIRQL) {
+    unsafe { KeReleaseSpinLock(LOG_LOCK.get(), irql) }
+}
+
+/// Append one captured event (runs in completion context, <= DISPATCH_LEVEL;
+/// the critical section is a short copy).
+fn log_event(ev: &[u8]) {
+    let irql = lock_log();
+    let used = LOG_LEN.load(Ordering::Relaxed) as usize;
+    if used + ev.len() <= 1024 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(ev.as_ptr(), LOG.get().cast::<u8>().add(used), ev.len());
+        }
+        LOG_LEN.store((used + ev.len()) as u32, Ordering::Relaxed);
     }
+    unlock_log(irql);
+}
+
+/// Called at PASSIVE_LEVEL from the IOCTL path.
+unsafe fn take_log(out: *mut u8, cap: usize) -> usize {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        let irql = lock_log();
+        let used = LOG_LEN.load(Ordering::Relaxed) as usize;
+        let n = used.min(cap);
+        core::ptr::copy_nonoverlapping(LOG.get().cast::<u8>(), out, n);
+        // keep whatever didn't fit
+        core::ptr::copy(LOG.get().cast::<u8>().add(n), LOG.get().cast::<u8>(), used - n);
+        LOG_LEN.store((used - n) as u32, Ordering::Relaxed);
+        unlock_log(irql);
+        n
+    }
+}
+
+unsafe fn inspect_event(urb: *mut URB) {
     unsafe {
         let r = &(*urb).__bindgen_anon_1.UrbBulkOrInterruptTransfer;
         if r.PipeHandle as *mut c_void != EVT_PIPE.load(Ordering::Acquire) {
             return;
         }
         let n = r.TransferBufferLength as usize;
-        if n < 6 {
+        if n < 4 {
             return;
         }
         let buf = transfer_buffer(r.TransferBuffer, r.TransferBufferMDL);
@@ -346,6 +399,13 @@ unsafe fn inspect_event(urb: *mut URB) {
             return;
         }
         let ev = core::slice::from_raw_parts_mut(buf, n);
+        if ev[0] == 0xFF && ev[2..4] == MSFT_PREFIX {
+            log_event(&ev[..n.min(2 + ev[1] as usize)]);
+            return;
+        }
+        if STATE.load(Ordering::Acquire) != ARMED || n < 6 {
+            return;
+        }
         let op_at = match ev[0] {
             EVT_COMMAND_COMPLETE => 3,
             EVT_COMMAND_STATUS => 4,

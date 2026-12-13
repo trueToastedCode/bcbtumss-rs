@@ -21,7 +21,7 @@ use hci::{Cmd, Handler, Resp};
 
 /// Firmware build number reported by FC79 / HCI revision (12 bits!).
 /// chipfw/build.ps1 reads it from here and passes it to bcmfw.
-pub const BUILD: u16 = 3004;
+pub const BUILD: u16 = 3006;
 
 /// One hook: replace the ROM word at `rom_addr` with `BL target`.
 #[repr(C)]
@@ -85,14 +85,16 @@ pub unsafe extern "C" fn hci_lookup_hook() {
     );
 }
 
-/// 0xFCF0 -> "bcbtums-rs\0" + build (LE16) + number of hooks + MSFT features (LE64).
+/// 0xFCF0 -> "bcbtums-rs\0" + build (LE16) + number of hooks + MSFT features (LE64)
+/// + RSSI monitor samples taken (LE32, 100 ms timer ticks).
 unsafe extern "C" fn cmd_fw_info(resp: *mut u8, cmd: *const u8) {
     let (mut resp, _cmd) = unsafe { (Resp::new(resp), Cmd::new(cmd)) };
-    let mut info = [0u8; 22];
+    let mut info = [0u8; 26];
     info[..10].copy_from_slice(b"bcbtums-rs");
     info[11..13].copy_from_slice(&BUILD.to_le_bytes());
     info[13] = HOOKS.len() as u8;
     info[14..22].copy_from_slice(&msft::FEATURES.to_le_bytes());
+    info[22..26].copy_from_slice(&msft::samples().to_le_bytes());
     resp.complete(0, &info);
 }
 

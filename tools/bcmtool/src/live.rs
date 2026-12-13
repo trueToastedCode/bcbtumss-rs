@@ -7,6 +7,7 @@ use std::mem::size_of;
 use std::os::windows::io::AsRawHandle;
 
 const IOCTL_BCBTUMS_HCI_COMMAND: u32 = 0x0022_2000;
+const IOCTL_BCBTUMS_READ_EVENTS: u32 = 0x0022_2004;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -107,6 +108,35 @@ impl Tap {
         Ok(out)
     }
 
+    /// Captured MSFT vendor events since the last call, split into events.
+    pub fn events(&self) -> Result<Vec<Vec<u8>>, String> {
+        let mut out = vec![0u8; 1024];
+        let mut n = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.0.as_raw_handle() as _,
+                IOCTL_BCBTUMS_READ_EVENTS,
+                core::ptr::null(),
+                0,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut n,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("DeviceIoControl: {}", std::io::Error::last_os_error()));
+        }
+        let mut v = Vec::new();
+        let mut d = &out[..n as usize];
+        while d.len() >= 2 {
+            let l = (2 + d[1] as usize).min(d.len());
+            v.push(d[..l].to_vec());
+            d = &d[l..];
+        }
+        Ok(v)
+    }
+
     /// Return parameters of a Command Complete (status first).
     pub fn complete(&self, cmd: &[u8]) -> Result<Vec<u8>, String> {
         let ev = self.command(cmd)?;
@@ -169,11 +199,49 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             }
             Ok(())
         }
+        Some("events") => {
+            for e in t.events()? {
+                println!("{}", describe(&e));
+            }
+            Ok(())
+        }
+        Some("monitor") => {
+            // monitor <handle> <high dBm> <low dBm> <low secs> <period x100ms> [run secs]
+            let n = |i: usize| -> Result<i64, String> {
+                let s = args.get(i).ok_or("monitor <handle> <high> <low> <low_secs> <period> [secs]")?;
+                if let Some(neg) = s.strip_prefix('-') { Ok(-(crate::num(neg)? as i64)) } else { Ok(crate::num(s)? as i64) }
+            };
+            let h = n(1)? as u16;
+            let (hi, lo, iv, per) = (n(2)? as i8 as u8, n(3)? as i8 as u8, n(4)? as u8, n(5)? as u8);
+            let secs = n(6).unwrap_or(10) as u64;
+            let _ = t.events()?;
+            let r = t.complete(&[0x78, 0xFD, 0x07, 0x01, h as u8, (h >> 8) as u8, hi, lo, iv, per])?;
+            println!("Monitor_Rssi -> {}", crate::hex(&r));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                for e in t.events()? {
+                    println!("{:>8.2}s  {}", secs as f64 - (end - std::time::Instant::now()).as_secs_f64(), describe(&e));
+                }
+            }
+            let r = t.complete(&[0x78, 0xFD, 0x03, 0x02, h as u8, (h >> 8) as u8])?;
+            println!("Cancel_Monitor_Rssi -> {}", crate::hex(&r));
+            Ok(())
+        }
         Some(hexcmd) => {
             let ev = t.command(&crate::bytes(hexcmd)?)?;
             println!("{}", crate::hex(&ev));
             Ok(())
         }
-        None => Err("live: [wake] conns | rssi [handle] | <hex command>".into()),
+        None => Err("live: [wake] conns | rssi [handle] | events | monitor ... | <hex command>".into()),
     }
+}
+
+/// Pretty-print a captured MSFT event (FF len 'b' 'R' code ...).
+fn describe(e: &[u8]) -> String {
+    if e.len() >= 9 && e[4] == 0x01 {
+        let h = u16::from_le_bytes([e[6], e[7]]);
+        return format!("RSSI_Event status {:02X} handle {h:#05x} rssi {} dBm   [{}]", e[5], e[8] as i8, crate::hex(e));
+    }
+    crate::hex(e)
 }

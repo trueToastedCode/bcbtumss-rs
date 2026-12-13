@@ -16,6 +16,9 @@
 //!   bcmtool live <hexbytes>               send one HCI command, print the answering event
 //!   bcmtool live conns                    list live ACL connection handles
 //!   bcmtool live rssi [handle]            HCI_Read_RSSI vs MSFT Read_Absolute_RSSI
+//!   bcmtool live events                   MSFT vendor events (prefix "bR") seen since last call
+//!   bcmtool live monitor <h> <hi> <lo> <low_s> <period> [secs]
+//!                                         MSFT Monitor_Rssi, print RSSI events, cancel
 //!   bcmtool live wake <live args>         same, while an inquiry keeps an idle adapter awake
 //!
 //! For the other commands switch the adapter to WinUSB first: scripts\dev-winusb.ps1 (back: scripts\dev-driver.ps1).
