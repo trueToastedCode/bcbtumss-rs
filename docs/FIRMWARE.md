@@ -126,6 +126,13 @@ instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw 
 | hook `0x16A2C` | baseband activity state reset (`0x16A2A`) | also abort a still-running activity (`0x82FEC`, ROM `0xAC90`) and restore register `0xE8AEC` = 0x8B. Broadcom's slot 28. | build 3014: runs twice at start-up |
 | hook `0x40C68` | radio calibration (`0x40C64`) | program radio register 0x43 from the calibration config (≤ 0x12, default 0x12) first; one extra measurement of the second setting after the initial settle, re-settling if it reads < 6. Search unchanged. Broadcom's slot 14. | build 3014: runs twice at start-up; RSSI/A2DP/HFP/LE scan normal |
 
+| hook `0x666C` (condition) | end of baseband activity (`0x6656`, record `0x82C64`) | decide the call to `0x6194` on the record's word +0x14 (passed as argument) instead of a byte behind its +0x10 pointer, which is dereferenced without a NULL check. Broadcom's slot 6. | build 3017: scenario unchanged |
+| hook `0x84C8` (condition) | link record type 3 / state 12 (`0x84BE`) | additionally require byte +0x25 == 0 before running `0x95F8` + `0x8F1A`; the rest of Broadcom's replacement is the ROM code with helpers inlined. Broadcom's slot 8. | build 3017: scenario unchanged |
+
+Condition fixes replace one load/compare pair with a `BL` to a naked stub that tests the new
+condition and branches back to one of the ROM function's own continuation points, so nothing else
+of the ROM function is duplicated.
+
 Vendor command `0xFCF2` (`bcmtool live fixes`, build ≥ 3016) reports how often each code fix ran.
 After start-up + A2DP + HFP + LE scan: radio_e8ae0 2342, hci_queues_reset 1, sco_cleanup 1,
 activity_reset 2, radio_calibrate 2, lmp_txq_remove 0, hw_seq 0. Answers longer than 26 bytes

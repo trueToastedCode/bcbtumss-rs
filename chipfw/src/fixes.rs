@@ -487,3 +487,60 @@ extern "C" fn radio_calibrate(p: u32) {
 pub unsafe extern "C" fn radio_calibrate_hook() {
     naked_asm!("bl {f}", "pop {{r4, r5, r6, pc}}", f = sym radio_calibrate);
 }
+
+// -------------------------------------------------------------------------
+// Condition fixes: a naked stub replaces a load/compare inside a ROM
+// function and branches back to one of the ROM's own continuation points,
+// so the rest of the ROM function runs unchanged.
+// -------------------------------------------------------------------------
+
+// ROM 0x6656 (end of a baseband activity whose state record is 0x82C64,
+// r5 = record): before finishing it calls 0x6194 when the byte at +0x16 of
+// the object pointed to by +0x10 is set - dereferencing +0x10 without a
+// NULL check (it is cleared at the end of this very function). We test the
+// record's own word at +0x14 instead and pass it to 0x6194, as Broadcom's
+// slot 6 does. Replaces `ldr r0,[r5,#0x10]; ldrb r3,[r0,#0x16]` at 0x666C;
+// continues at the `bl 0x6194` (0x6674) or after it (0x6678).
+#[unsafe(naked)]
+pub unsafe extern "C" fn activity_end_cond_hook() {
+    naked_asm!(
+        "ldr r0, [r5, #0x14]",
+        "cmp r0, #0",
+        "beq 1f",
+        "ldr r3, ={call}",
+        "bx r3",
+        "1:",
+        "ldr r3, ={skip}",
+        "bx r3",
+        ".ltorg",
+        call = const 0x0000_6674 | 1,
+        skip = const 0x0000_6678 | 1,
+    );
+}
+
+// ROM 0x84BE (r4 = r0 = link record): for a record of type 3 in state 12 it
+// runs 0x95F8 + 0x8F1A (when it is not the current activity, or the timing
+// check passes). Broadcom's slot 8 adds the condition that the byte at
+// +0x25 is zero; everything else in their replacement is the ROM code with
+// its helpers inlined. Replaces `ldrb r3,[r0,#0x14]; cmp r3,#0xC` at 0x84C8;
+// continues at 0x84CE (the state-12 block) or 0x850C (after it).
+#[unsafe(naked)]
+pub unsafe extern "C" fn link_state12_cond_hook() {
+    naked_asm!(
+        "ldrb r3, [r4, #0x14]",
+        "cmp r3, #12",
+        "bne 1f",
+        "movs r3, #0x25",
+        "ldrb r3, [r4, r3]",
+        "cmp r3, #0",
+        "bne 1f",
+        "ldr r3, ={cont}",
+        "bx r3",
+        "1:",
+        "ldr r3, ={skip}",
+        "bx r3",
+        ".ltorg",
+        cont = const 0x0000_84CE | 1,
+        skip = const 0x0000_850C | 1,
+    );
+}
