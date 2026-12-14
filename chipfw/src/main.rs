@@ -25,7 +25,7 @@ use hci::{Cmd, Handler, Resp};
 
 /// Firmware build number reported by FC79 / HCI revision (12 bits!).
 /// chipfw/build.ps1 reads it from here and passes it to bcmfw.
-pub const BUILD: u16 = 3013;
+pub const BUILD: u16 = 3016;
 
 /// One hook: replace the ROM word at `rom_addr` with `BL target`.
 #[repr(C)]
@@ -36,7 +36,7 @@ pub struct Hook {
 
 #[used]
 #[unsafe(link_section = ".bcbtums.hooks")]
-static HOOKS: [Hook; 9] = [
+static HOOKS: [Hook; 11] = [
     // HCI command dispatcher (ROM 0x2A948..): `bl 0x2A914` = handler lookup.
     Hook { rom_addr: 0x0002_A9D0, target: hci_lookup_hook },
     // LE advertising-report batch flushes (`bl 0x46E80` with r0 = batch):
@@ -52,6 +52,8 @@ static HOOKS: [Hook; 9] = [
     Hook { rom_addr: 0x0000_F53C, target: fixes::sco_cleanup_hook },
     Hook { rom_addr: 0x0002_7C48, target: fixes::lmp_txq_remove_hook },
     Hook { rom_addr: 0x0003_1B98, target: fixes::hw_seq_hook },
+    Hook { rom_addr: 0x0001_6A2C, target: fixes::activity_reset_hook },
+    Hook { rom_addr: 0x0004_0C68, target: fixes::radio_calibrate_hook },
 ];
 
 /// Replaces `bl 0x46E80`: filter the batch, then let the ROM send it.
@@ -102,6 +104,9 @@ const ROM_HCI_LOOKUP: u32 = 0x0002_A914 | 1;
 pub const OP_FW_INFO: u16 = 0xFCF0;
 /// Vendor command "bcbtums-rs Read Advertisement Monitor Stats".
 pub const OP_ADV_STATS: u16 = 0xFCF1;
+/// Vendor command "bcbtums-rs Read Fix Counters": u16 LE per code fix, in
+/// the order of fixes::FIX_NAMES.
+pub const OP_FIX_HITS: u16 = 0xFCF2;
 
 /// Our command table: opcode -> handler, or None to use the ROM's.
 #[unsafe(no_mangle)]
@@ -109,6 +114,7 @@ pub extern "C" fn lookup(opcode: u32) -> Option<Handler> {
     match opcode as u16 {
         OP_FW_INFO => Some(cmd_fw_info),
         OP_ADV_STATS => Some(cmd_adv_stats),
+        OP_FIX_HITS => Some(cmd_fix_hits),
         msft::OPCODE => Some(msft::handle),
         _ => None,
     }
@@ -156,6 +162,17 @@ unsafe extern "C" fn cmd_fw_info(resp: *mut u8, cmd: *const u8) {
 unsafe extern "C" fn cmd_adv_stats(resp: *mut u8, _cmd: *const u8) {
     let mut resp = unsafe { Resp::new(resp) };
     resp.complete(0, &msft::adv_stats());
+}
+
+/// 0xFCF2 -> fixes::hits(), 7 x u16 LE (saturating). A 28-byte answer
+/// was never delivered, 26 bytes (0xFCF0) are; keep answers small.
+unsafe extern "C" fn cmd_fix_hits(resp: *mut u8, _cmd: *const u8) {
+    let mut resp = unsafe { Resp::new(resp) };
+    let mut r = [0u8; 14];
+    for (i, h) in fixes::hits().iter().enumerate() {
+        r[i * 2..i * 2 + 2].copy_from_slice(&((*h).min(0xFFFF) as u16).to_le_bytes());
+    }
+    resp.complete(0, &r);
 }
 
 #[panic_handler]

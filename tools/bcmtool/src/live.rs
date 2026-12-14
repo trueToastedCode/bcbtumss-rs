@@ -243,6 +243,21 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             let secs = args.get(2).map(|s| crate::num(s)).transpose()?.unwrap_or(60) as u64;
             record(&t, file, secs)
         }
+        Some("fixes") => {
+            // chipfw 0xFCF2: how often each re-implemented ROM fix ran
+            const NAMES: [&str; 7] =
+                ["radio_e8ae0", "hci_queues_reset", "sco_cleanup", "lmp_txq_remove", "hw_seq", "activity_reset", "radio_calibrate"];
+            let r = t.complete(&[0xF2, 0xFC, 0x00])?;
+            if r.first() != Some(&0) {
+                return Err(format!("FCF2 status {:02X} (firmware older than 3016?)", r.first().copied().unwrap_or(0xFF)));
+            }
+            for (i, n) in NAMES.iter().enumerate() {
+                if let Some(b) = r.get(1 + i * 2..3 + i * 2) {
+                    println!("{n:<18} {}", u16::from_le_bytes([b[0], b[1]]));
+                }
+            }
+            Ok(())
+        }
         Some("events") => {
             for e in t.events()? {
                 println!("{}", describe(&e));

@@ -123,6 +123,13 @@ instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw 
 | hook `0xF53C` | SCO/eSCO link teardown (`0xF53A`) | always release the two buffers shared by voice links (`0x84444`/`0x8449C`); the ROM only did when its 3-bit link count read exactly 1. Broadcom's slot 21. | build 3013: 4 HFP sessions; pointers stay NULL in the mSBC path |
 | hook `0x27C48` | LMP transmit-queue removal (`0x27C44`, used on LMP_accepted for sniff/unsniff requests) | don't unlink/free the queue head while it is being transmitted (+0x10 == 0, state 2); free with the pool free. Broadcom's slot 23. | build 3013: sniff/unsniff in the scenario |
 | hook `0x31B98` | hardware register sequence (`0x31B94`) | bit 25 of `0xE801C` cleared during the sequence and restored after (function of the bit not identified). Broadcom's slot 70. | build 3013: scenario unchanged |
+| hook `0x16A2C` | baseband activity state reset (`0x16A2A`) | also abort a still-running activity (`0x82FEC`, ROM `0xAC90`) and restore register `0xE8AEC` = 0x8B. Broadcom's slot 28. | build 3014: runs twice at start-up |
+| hook `0x40C68` | radio calibration (`0x40C64`) | program radio register 0x43 from the calibration config (≤ 0x12, default 0x12) first; one extra measurement of the second setting after the initial settle, re-settling if it reads < 6. Search unchanged. Broadcom's slot 14. | build 3014: runs twice at start-up; RSSI/A2DP/HFP/LE scan normal |
+
+Vendor command `0xFCF2` (`bcmtool live fixes`, build ≥ 3016) reports how often each code fix ran.
+After start-up + A2DP + HFP + LE scan: radio_e8ae0 2342, hci_queues_reset 1, sco_cleanup 1,
+activity_reset 2, radio_calibrate 2, lmp_txq_remove 0, hw_seq 0. Answers longer than 26 bytes
+were not delivered (a 28-byte one timed out), so `hci::MAX_RET` is 26.
 
 ### Broadcom's 14 one-word patches, triaged
 

@@ -10,6 +10,23 @@
 use core::arch::naked_asm;
 use core::mem::transmute;
 
+/// How often each code fix ran (read with vendor command 0xFCF2); plain
+/// volatile counters, an occasional lost increment does not matter.
+pub const FIX_NAMES: [&str; 7] =
+    ["radio_e8ae0", "hci_queues_reset", "sco_cleanup", "lmp_txq_remove", "hw_seq", "activity_reset", "radio_calibrate"];
+static mut HITS: [u32; 7] = [0; 7];
+
+fn hit(i: usize) {
+    unsafe {
+        let p = core::ptr::addr_of_mut!(HITS) as *mut u32;
+        p.add(i).write_volatile(p.add(i).read_volatile().wrapping_add(1));
+    }
+}
+
+pub fn hits() -> [u32; 7] {
+    unsafe { core::ptr::addr_of!(HITS).read_volatile() }
+}
+
 fn rd8(a: u32) -> u8 {
     unsafe { (a as *const u8).read_volatile() }
 }
@@ -141,6 +158,7 @@ const RADIO_MODE: u32 = 0x0008_0838;
 const ROM_RADIO_PROFILE: u32 = 0x0005_5308;
 
 extern "C" fn radio_e8ae0(n: u32) {
+    hit(0);
     wr32(RADIO_REG_E8AE0, n.wrapping_sub(1));
     if rd8(RADIO_MODE) == 3 {
         rom3(ROM_RADIO_PROFILE, n, 0, 0);
@@ -175,6 +193,7 @@ const ROM_BUF_FREE: u32 = 0x0003_15CC;
 const ROM_RESET_STATE: u32 = 0x0002_6A70;
 
 extern "C" fn hci_queues_reset() {
+    hit(1);
     for i in 0..13 {
         let q = QUEUES + i * 0x20;
         rom3(ROM_QUEUE_RESET, q, 0, 0);
@@ -225,6 +244,7 @@ fn free_slot(p: u32) {
 }
 
 extern "C" fn sco_cleanup(link: u32) {
+    hit(2);
     wr32(link + 0xE4, rd32(link + 0xE4) & !(1 << 20));
     if rom3(ROM_SCO_DROP_BUF, link, 0, 0) != 0 {
         wr32(link + 0x5C, 0);
@@ -262,6 +282,7 @@ const ROM_LIST_UNLINK: u32 = 0x0003_215E;
 const ROM_POOL_FREE: u32 = 0x0003_1540;
 
 extern "C" fn lmp_txq_remove(link: u32, id: u32) {
+    hit(3);
     let q = LMP_QUEUES + (rd32(link) << 5);
     let list = rd32(q + 8);
     if list == 0 {
@@ -313,6 +334,7 @@ const ROM_HW_SEQ_PRE: u32 = 0x0003_180E;
 const ROM_HW_WAIT: u32 = 0x0003_1E38;
 
 extern "C" fn hw_seq(addr: u32, data: u32) {
+    hit(4);
     wr32(HW_ADDR, addr);
     if rd32(data) & 1 != 0 {
         rom3(ROM_HW_SEQ_PRE, addr, data, 0);
@@ -338,4 +360,130 @@ extern "C" fn hw_seq(addr: u32, data: u32) {
 #[unsafe(naked)]
 pub unsafe extern "C" fn hw_seq_hook() {
     naked_asm!("bl {f}", "pop {{r4, r5, pc}}", f = sym hw_seq);
+}
+
+// -------------------------------------------------------------------------
+// Baseband activity state reset (0x82D2C).
+//
+// ROM 0x16A2A clears the 7-word activity state at 0x82D2C (0x54F2C) and
+// stops its timer (0x8C520, ROM timer_stop 0x4D462). It leaves a running
+// activity record at 0x82FEC alone and does not restore register 0xE8AEC,
+// which the activity code at 0x17008 sets to 0x8B. We additionally abort
+// that activity (ROM 0xAC90) when one is active (first word non-zero) and
+// write 0x8B to 0xE8AEC. Same as Broadcom's slot 28.
+// -------------------------------------------------------------------------
+
+const ACT_STATE: u32 = 0x0008_2D2C;
+const ROM_MEMCLR: u32 = 0x0005_4F2C;
+const ACT_TIMER: u32 = 0x0008_C520;
+const ROM_TIMER_STOP: u32 = 0x0004_D462;
+const ACT_RECORD: u32 = 0x0008_2FEC;
+const ROM_ACT_ABORT: u32 = 0x0000_AC90;
+const REG_E8AEC: u32 = 0x000E_8AEC;
+
+extern "C" fn activity_reset() {
+    hit(5);
+    rom3(ROM_MEMCLR, ACT_STATE, 7, 0);
+    rom3(ROM_TIMER_STOP, ACT_TIMER, 0, 0);
+    if rd32(ACT_RECORD) != 0 {
+        rom3(ROM_ACT_ABORT, 0, 0, 0);
+    }
+    wr32(REG_E8AEC, 0x8B);
+}
+
+/// BL from 0x16A2C, after 0x16A2A's `push {lr}`.
+#[unsafe(naked)]
+pub unsafe extern "C" fn activity_reset_hook() {
+    naked_asm!("bl {f}", "pop {{pc}}", f = sym activity_reset);
+}
+
+// -------------------------------------------------------------------------
+// Radio calibration (ROM 0x40C64).
+//
+// The ROM searches two settings, starting at +0x3FF (+8) and -0x3FF
+// (+0x10): apply a setting (0x40F9A converts it; written to *p[0], *p[1]
+// cleared), measure (0x410A8(4)), compare the two results and move the
+// worse end by 3*|delta|-2 (0x41154), at most 12 rounds until |delta| <= 4;
+// result: span (+0x1C) and centre (+0x20). Before measuring it settles once
+// (0x41078) with the first setting applied.
+// We add, as Broadcom's slot 14 does: radio register 0x43 is programmed
+// first (via 0x33248) with the byte at +0x55 of the calibration config
+// (*0x8CCD4) when the feature bit 1 of 0x81B2C is set and the value is
+// <= 0x12, else 0x12; and after the first settle the second setting is
+// applied and measured once, with another settle if that reading is < 6.
+// The search itself is unchanged (0x411E0 = apply + 0x410A8(4)).
+// -------------------------------------------------------------------------
+
+const ROM_RADIO_WRITE: u32 = 0x0003_3248;
+const CAL_FEATURES: u32 = 0x0008_1B2C;
+const CAL_CONFIG_PTR: u32 = 0x0008_CCD4;
+const ROM_CAL_CONVERT: u32 = 0x0004_0F9A;
+const ROM_CAL_SETTLE: u32 = 0x0004_1078;
+const ROM_CAL_MEASURE: u32 = 0x0004_10A8;
+const ROM_CAL_MAG: u32 = 0x0004_1154;
+
+fn cal_apply(p: u32, setting: u32) {
+    let v = rom3(ROM_CAL_CONVERT, setting, 0, 0);
+    wr32(rd32(p), v);
+    wr32(rd32(p + 4), 0);
+}
+
+fn cal_measure() -> i32 {
+    rom3(ROM_CAL_MEASURE, 4, 0, 0) as i32
+}
+
+extern "C" fn radio_calibrate(p: u32) {
+    hit(6);
+    let mut reg43 = 0x12;
+    if rd32(CAL_FEATURES) & 2 != 0 {
+        let v = rd8(rd32(CAL_CONFIG_PTR) + 0x55) as u32;
+        if v <= 0x12 {
+            reg43 = v;
+        }
+    }
+    rom3(ROM_RADIO_WRITE, 0x43, reg43, 0);
+
+    wr32(p + 8, 0x3FF);
+    wr32(p + 0x10, (-0x3FFi32) as u32);
+    cal_apply(p, p + 8);
+    rom3(ROM_CAL_SETTLE, 0, 0, 0);
+    cal_apply(p, p + 0x10);
+    let b = cal_measure();
+    wr32(p + 0x14, b as u32);
+    if b < 6 {
+        rom3(ROM_CAL_SETTLE, 0, 0, 0);
+    }
+    let mut rounds = 0;
+    loop {
+        cal_apply(p, p + 8);
+        let a = cal_measure();
+        wr32(p + 0xC, a as u32);
+        cal_apply(p, p + 0x10);
+        let b = cal_measure();
+        wr32(p + 0x14, b as u32);
+        let d = b.wrapping_sub(a);
+        let m = rom3(ROM_CAL_MAG, d as u32, 0, 0) as i32;
+        if m <= 4 {
+            break;
+        }
+        rounds += 1;
+        if rounds == 12 {
+            break;
+        }
+        if d > 4 {
+            wr32(p + 0x10, (rd32(p + 0x10) as i32).wrapping_add(3 * m - 2) as u32);
+        } else {
+            wr32(p + 8, (rd32(p + 8) as i32).wrapping_sub(3 * m - 2) as u32);
+        }
+    }
+    let hi = rd32(p + 8) as i32;
+    let lo = rd32(p + 0x10) as i32;
+    wr32(p + 0x1C, hi.wrapping_sub(lo) as u32);
+    wr32(p + 0x20, (hi.wrapping_add(lo) / 2) as u32);
+}
+
+/// BL from 0x40C68, after 0x40C64's `push {r4-r6, lr}; movs r5, #0`; r0 = p.
+#[unsafe(naked)]
+pub unsafe extern "C" fn radio_calibrate_hook() {
+    naked_asm!("bl {f}", "pop {{r4, r5, r6, pc}}", f = sym radio_calibrate);
 }

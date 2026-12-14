@@ -7,7 +7,9 @@
 //! The response buffer holds at least 30 bytes of return parameters
 //! (stack frame of the dispatcher at ROM 0x2A948); stay below that.
 
-pub const MAX_RET: usize = 28;
+/// 0xFCF0's 26 bytes are delivered, a 28-byte answer (0xFCF2 in 3015) was
+/// not; stay at 26.
+pub const MAX_RET: usize = 26;
 
 pub type Handler = unsafe extern "C" fn(resp: *mut u8, cmd: *const u8);
 
