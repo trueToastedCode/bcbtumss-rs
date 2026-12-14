@@ -196,3 +196,146 @@ extern "C" fn hci_queues_reset() {
 pub unsafe extern "C" fn hci_queues_reset_hook() {
     naked_asm!("bl {f}", "pop {{r4, r5, pc}}", f = sym hci_queues_reset);
 }
+
+// -------------------------------------------------------------------------
+// SCO/eSCO link cleanup: shared voice buffers.
+//
+// ROM 0xF53A tears down a synchronous link (records of 0x140 bytes at
+// 0x81C94): clears bit 20 of +0xE4, drops/frees the link's buffers (+0x5C,
+// +0x04), and frees the two buffers shared by all synchronous links (at
+// 0x84444 / 0x8449C, allocated on demand by 0xF88C/0x28460 only when they
+// are NULL) - but only if the 3-bit link count in 0x80B4C bits 19..21
+// (read by ROM 0xF4A4) is exactly 1. When the count no longer says 1 at that
+// point the buffers stay allocated after the last voice link is gone.
+// We always release them on teardown (they are re-allocated on demand).
+// Same as Broadcom's slot 21. (Not exercised by the mSBC/transparent HFP
+// path seen here: both pointers stay NULL.)
+// -------------------------------------------------------------------------
+
+const ROM_SCO_DROP_BUF: u32 = 0x0000_F958;
+const SCO_SHARED_BUF_A: u32 = 0x0008_4444;
+const SCO_SHARED_BUF_B: u32 = 0x0008_449C;
+
+fn free_slot(p: u32) {
+    let b = rd32(p);
+    if b != 0 {
+        rom3(ROM_BUF_FREE, b, 0, 0);
+        wr32(p, 0);
+    }
+}
+
+extern "C" fn sco_cleanup(link: u32) {
+    wr32(link + 0xE4, rd32(link + 0xE4) & !(1 << 20));
+    if rom3(ROM_SCO_DROP_BUF, link, 0, 0) != 0 {
+        wr32(link + 0x5C, 0);
+    }
+    free_slot(link + 0x5C);
+    free_slot(link + 0x04);
+    free_slot(SCO_SHARED_BUF_A);
+    free_slot(SCO_SHARED_BUF_B);
+}
+
+/// BL from 0xF53C, after 0xF53A's `push {r4, r5, lr}`; r0 = link.
+#[unsafe(naked)]
+pub unsafe extern "C" fn sco_cleanup_hook() {
+    naked_asm!("bl {f}", "pop {{r4, r5, pc}}", f = sym sco_cleanup);
+}
+
+// -------------------------------------------------------------------------
+// LMP transmit queue: don't free the PDU that is being transmitted.
+//
+// ROM 0x27C44 `lmp_txq_remove(link, id)` searches the link's transmit queue
+// (0x8297C + link_index * 0x20, list at +8) for a queued LMP PDU - by
+// opcode (byte +0xC >> 1) or, with bit 7 of id set, by the extended/
+// accepted opcode (+0xD) - and unlinks (0x3215E) and frees it. 0x27C9C
+// uses it when LMP_accepted arrives for sniff/unsniff requests (+0xD 23/24)
+// to drop the now-obsolete request. If that PDU is the queue head while the
+// queue is in transmission (+0x10 == 0, state +0x1F == 2), the baseband is
+// still working on the buffer that gets freed. We leave the head alone in
+// that case; otherwise unlink and free it with the pool free (0x31540).
+// Same as Broadcom's slot 23. Sniff/unsniff are used constantly with
+// headsets (see the HCI scenario).
+// -------------------------------------------------------------------------
+
+const LMP_QUEUES: u32 = 0x0008_297C;
+const ROM_LIST_UNLINK: u32 = 0x0003_215E;
+const ROM_POOL_FREE: u32 = 0x0003_1540;
+
+extern "C" fn lmp_txq_remove(link: u32, id: u32) {
+    let q = LMP_QUEUES + (rd32(link) << 5);
+    let list = rd32(q + 8);
+    if list == 0 {
+        return;
+    }
+    let first = rd32(list);
+    let key = (id & 0x7F) as u8;
+    let mut e = first;
+    loop {
+        let hit = if id & 0x80 != 0 { rd8(e + 0xD) == key } else { rd8(e + 0xC) >> 1 == key };
+        if hit {
+            if e == first && rd8(q + 0x10) == 0 && rd8(q + 0x1F) == 2 {
+                return;
+            }
+            rom3(ROM_LIST_UNLINK, e, q + 8, 0);
+            rom3(ROM_POOL_FREE, e, 0, 0);
+            return;
+        }
+        e = rd32(e);
+        if e == first {
+            return;
+        }
+    }
+}
+
+/// BL from 0x27C48, after 0x27C44's `push {r4-r6, lr}` (r1 copied to r2,
+/// r0/r1 unchanged): r0 = link, r1 = id.
+#[unsafe(naked)]
+pub unsafe extern "C" fn lmp_txq_remove_hook() {
+    naked_asm!("bl {f}", "pop {{r4, r5, r6, pc}}", f = sym lmp_txq_remove);
+}
+
+// -------------------------------------------------------------------------
+// Hardware register-programming sequence: mask bit 25 of 0xE801C.
+//
+// ROM 0x31B94 `hw_seq(addr, data[2])` writes addr to 0xE8200 (with an extra
+// step 0x3180E when data[0] bit 0 is set), clears control 0xE8080, waits
+// twice (0x31E38), writes data to 0xE820C/0xE8208, sets 0xE8080 = 2, waits
+// three times and clears the data registers. We do the same with bit 25
+// of the neighbouring register 0xE801C cleared for the duration of the
+// sequence and restored afterwards. Same as Broadcom's slot 70
+// (hardware-level workaround; the function of bit 25 is not identified).
+// -------------------------------------------------------------------------
+
+const HW_ADDR: u32 = 0x000E_8200;
+const HW_CTRL: u32 = 0x000E_8080;
+const HW_E801C: u32 = 0x000E_801C;
+const ROM_HW_SEQ_PRE: u32 = 0x0003_180E;
+const ROM_HW_WAIT: u32 = 0x0003_1E38;
+
+extern "C" fn hw_seq(addr: u32, data: u32) {
+    wr32(HW_ADDR, addr);
+    if rd32(data) & 1 != 0 {
+        rom3(ROM_HW_SEQ_PRE, addr, data, 0);
+    }
+    wr32(HW_CTRL, 0);
+    let saved = rd32(HW_E801C);
+    wr32(HW_E801C, saved & !(1 << 25));
+    rom3(ROM_HW_WAIT, 0, 0, 0);
+    rom3(ROM_HW_WAIT, 0, 0, 0);
+    wr32(HW_ADDR + 0xC, rd32(data));
+    wr32(HW_ADDR + 0x8, rd32(data + 4));
+    wr32(HW_CTRL, 2);
+    rom3(ROM_HW_WAIT, 0, 0, 0);
+    rom3(ROM_HW_WAIT, 0, 0, 0);
+    rom3(ROM_HW_WAIT, 0, 0, 0);
+    wr32(HW_E801C, saved);
+    wr32(HW_ADDR + 0xC, 0);
+    wr32(HW_ADDR + 0x8, 0);
+}
+
+/// BL from 0x31B98, after 0x31B94's `push {r4, r5, lr}` (r1 copied to r5):
+/// r0 = addr, r1 = data.
+#[unsafe(naked)]
+pub unsafe extern "C" fn hw_seq_hook() {
+    naked_asm!("bl {f}", "pop {{r4, r5, pc}}", f = sym hw_seq);
+}

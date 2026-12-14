@@ -120,6 +120,9 @@ instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw 
 | word | `0x08098` in the baseband scheduler (`0x7F36`) | activity exactly 4 half-slots away is treated as "due now" instead of being armed (one half-slot more lead time). Broadcom's slot 13. | build 3011: regression scenario unchanged |
 | word `0xE084` + hook `0xE088` | `radio_e8ae0` (`0xE086`) | after writing radio register `0xE8AE0`, re-apply the radio parameter set (`0x55308`) when the mode byte `0x80838` is 3 (meaning of mode 3 not identified). Broadcom's slots 3/4. | build 3012: words read back; scenario unchanged |
 | hook `0x26AC0` | HCI_Reset queue flush (`0x26ABC`) | free the pool buffer still owned by a record at `0x85980` (state 2) before the reset clears it – a buffer leak per reset. Broadcom's slot 26. | build 3012: scenario unchanged (reset runs at every stack start) |
+| hook `0xF53C` | SCO/eSCO link teardown (`0xF53A`) | always release the two buffers shared by voice links (`0x84444`/`0x8449C`); the ROM only did when its 3-bit link count read exactly 1. Broadcom's slot 21. | build 3013: 4 HFP sessions; pointers stay NULL in the mSBC path |
+| hook `0x27C48` | LMP transmit-queue removal (`0x27C44`, used on LMP_accepted for sniff/unsniff requests) | don't unlink/free the queue head while it is being transmitted (+0x10 == 0, state 2); free with the pool free. Broadcom's slot 23. | build 3013: sniff/unsniff in the scenario |
+| hook `0x31B98` | hardware register sequence (`0x31B94`) | bit 25 of `0xE801C` cleared during the sequence and restored after (function of the bit not identified). Broadcom's slot 70. | build 3013: scenario unchanged |
 
 ### Broadcom's 14 one-word patches, triaged
 
