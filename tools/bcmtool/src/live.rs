@@ -245,8 +245,16 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         }
         Some("fixes") => {
             // chipfw 0xFCF2: how often each re-implemented ROM fix ran
-            const NAMES: [&str; 7] =
-                ["radio_e8ae0", "hci_queues_reset", "sco_cleanup", "lmp_txq_remove", "hw_seq", "activity_reset", "radio_calibrate"];
+            const NAMES: [&str; 8] = [
+                "radio_e8ae0",
+                "hci_queues_reset",
+                "sco_cleanup",
+                "lmp_txq_remove",
+                "hw_seq",
+                "activity_reset",
+                "radio_calibrate",
+                "link_urgency",
+            ];
             let r = t.complete(&[0xF2, 0xFC, 0x00])?;
             if r.first() != Some(&0) {
                 return Err(format!("FCF2 status {:02X} (firmware older than 3016?)", r.first().copied().unwrap_or(0xFF)));

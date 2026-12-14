@@ -12,9 +12,17 @@ use core::mem::transmute;
 
 /// How often each code fix ran (read with vendor command 0xFCF2); plain
 /// volatile counters, an occasional lost increment does not matter.
-pub const FIX_NAMES: [&str; 7] =
-    ["radio_e8ae0", "hci_queues_reset", "sco_cleanup", "lmp_txq_remove", "hw_seq", "activity_reset", "radio_calibrate"];
-static mut HITS: [u32; 7] = [0; 7];
+pub const FIX_NAMES: [&str; 8] = [
+    "radio_e8ae0",
+    "hci_queues_reset",
+    "sco_cleanup",
+    "lmp_txq_remove",
+    "hw_seq",
+    "activity_reset",
+    "radio_calibrate",
+    "link_urgency",
+];
+static mut HITS: [u32; 8] = [0; 8];
 
 fn hit(i: usize) {
     unsafe {
@@ -23,7 +31,7 @@ fn hit(i: usize) {
     }
 }
 
-pub fn hits() -> [u32; 7] {
+pub fn hits() -> [u32; 8] {
     unsafe { core::ptr::addr_of!(HITS).read_volatile() }
 }
 
@@ -32,6 +40,12 @@ fn rd8(a: u32) -> u8 {
 }
 fn rd32(a: u32) -> u32 {
     unsafe { (a as *const u32).read_volatile() }
+}
+fn rd16(a: u32) -> u32 {
+    unsafe { (a as *const u16).read_volatile() as u32 }
+}
+fn wr8(a: u32, v: u8) {
+    unsafe { (a as *mut u8).write_volatile(v) }
 }
 fn wr32(a: u32, v: u32) {
     unsafe { (a as *mut u32).write_volatile(v) }
@@ -543,4 +557,92 @@ pub unsafe extern "C" fn link_state12_cond_hook() {
         cont = const 0x0000_84CE | 1,
         skip = const 0x0000_850C | 1,
     );
+}
+
+// -------------------------------------------------------------------------
+// Link urgency level (ROM 0x5220).
+//
+// For the current link record (*0x821B4) the ROM computes how long the link
+// has been without the relevant traffic (the largest of several ages
+// against the link clock, 0x318DA/0x31810, 16-bit) and stores an urgency
+// level 0..7 at +0xA5 (= +0x94+0x11) using the threshold tables at 0x80234
+// and 0x802EC (levels 6/7 depend on the object from 0xB094 being of type
+// 0x11). If the link's supervision limit (+0x96) is exceeded it instead
+// starts the timeout handling (0x69CE, 0x11380) and stops.
+// Broadcom's slot 18 keeps all of that and adds one rule at the end: when
+// the byte at +0xAC (= +0x94+0x18) is 1, levels 5 and 6 are lowered to 4.
+// Re-implemented here instruction by instruction, plus that rule.
+// (Low-level port: what +0xAC marks is not identified yet.)
+// -------------------------------------------------------------------------
+
+const CUR_LINK: u32 = 0x0008_21B4;
+const ROM_LINK_CLOCK: u32 = 0x0003_18DA;
+const ROM_CLOCK_DIFF: u32 = 0x0003_1810;
+const ROM_LINK_TIMEOUT: u32 = 0x0000_69CE;
+const ROM_LINK_TIMEOUT_EVT: u32 = 0x0001_1380;
+const ROM_LINK_OBJ: u32 = 0x0000_B094;
+const URGENCY_T1: u32 = 0x0008_0234;
+const URGENCY_T2: u32 = 0x0008_02EC;
+
+extern "C" fn link_urgency() {
+    hit(7);
+    let rec = rd32(CUR_LINK);
+    let now = rom3(ROM_LINK_CLOCK, rd8(rec + 0xE) as u32, 0, 0) >> 1;
+    let mut age = rom3(ROM_CLOCK_DIFF, now, rd32(rec + 0x48), 0);
+    let q = rec + 0x94;
+    let limit = rd16(q + 2);
+    if limit != 0 && age > limit {
+        let st = rd8(rec + 0x14);
+        if st != 0x0B && st != 0x0D {
+            rom3(ROM_LINK_TIMEOUT, rec, q, limit);
+            rom3(ROM_LINK_TIMEOUT_EVT, 1 << 12, rd8(rec + 0x64 + 0x1C) as u32, 0);
+            return;
+        }
+    }
+    let since = |off: u32| now.wrapping_sub(rd16(q + off)) & 0xFFFF;
+    if rd8(q + 0x14) != 0 {
+        age = age.max(since(6));
+    }
+    if rd32(rec + 0x7C) != 0 {
+        age = age.max(since(8));
+    }
+    let t4 = since(4);
+    age = age.max(t4);
+    let r7 = rd16(q).wrapping_sub(4);
+    if t4 >= r7 && rd8(q + 0x13) >= 2 {
+        wr8(q + 0x13, 0);
+    }
+    let level: u8 = if age <= rd16(URGENCY_T1) {
+        if t4 < r7 { 0 } else { 3 }
+    } else if age <= rd16(URGENCY_T1 + 2) {
+        4
+    } else if age <= rd16(URGENCY_T1 + 4) {
+        5
+    } else {
+        let o = rom3(ROM_LINK_OBJ, rd8(rec + 0x64 + 0x1C) as u32, 0, 0);
+        if o != 0 && rd8(o + 0x10) == 0x11 {
+            if age <= rd16(URGENCY_T2 + 2) {
+                5
+            } else if age <= rd16(URGENCY_T2 + 4) {
+                wr8(o + 0x12, 0x5E);
+                6
+            } else {
+                7
+            }
+        } else if age <= rd16(URGENCY_T1 + 6) {
+            6
+        } else {
+            7
+        }
+    };
+    wr8(q + 0x11, level);
+    if rd8(q + 0x18) == 1 && (level == 5 || level == 6) {
+        wr8(q + 0x11, 4);
+    }
+}
+
+/// BL from 0x5224, after 0x5220's `push {r4-r7, lr}; ldr r5, =0x821B4`.
+#[unsafe(naked)]
+pub unsafe extern "C" fn link_urgency_hook() {
+    naked_asm!("bl {f}", "pop {{r4, r5, r6, r7, pc}}", f = sym link_urgency);
 }

@@ -25,7 +25,7 @@ use hci::{Cmd, Handler, Resp};
 
 /// Firmware build number reported by FC79 / HCI revision (12 bits!).
 /// chipfw/build.ps1 reads it from here and passes it to bcmfw.
-pub const BUILD: u16 = 3017;
+pub const BUILD: u16 = 3018;
 
 /// One hook: replace the ROM word at `rom_addr` with `BL target`.
 #[repr(C)]
@@ -36,7 +36,7 @@ pub struct Hook {
 
 #[used]
 #[unsafe(link_section = ".bcbtums.hooks")]
-static HOOKS: [Hook; 13] = [
+static HOOKS: [Hook; 14] = [
     // HCI command dispatcher (ROM 0x2A948..): `bl 0x2A914` = handler lookup.
     Hook { rom_addr: 0x0002_A9D0, target: hci_lookup_hook },
     // LE advertising-report batch flushes (`bl 0x46E80` with r0 = batch):
@@ -56,6 +56,7 @@ static HOOKS: [Hook; 13] = [
     Hook { rom_addr: 0x0004_0C68, target: fixes::radio_calibrate_hook },
     Hook { rom_addr: 0x0000_666C, target: fixes::activity_end_cond_hook },
     Hook { rom_addr: 0x0000_84C8, target: fixes::link_state12_cond_hook },
+    Hook { rom_addr: 0x0000_5224, target: fixes::link_urgency_hook },
 ];
 
 /// Replaces `bl 0x46E80`: filter the batch, then let the ROM send it.
@@ -166,11 +167,11 @@ unsafe extern "C" fn cmd_adv_stats(resp: *mut u8, _cmd: *const u8) {
     resp.complete(0, &msft::adv_stats());
 }
 
-/// 0xFCF2 -> fixes::hits(), 7 x u16 LE (saturating). A 28-byte answer
+/// 0xFCF2 -> fixes::hits(), u16 LE each (saturating). A 28-byte answer
 /// was never delivered, 26 bytes (0xFCF0) are; keep answers small.
 unsafe extern "C" fn cmd_fix_hits(resp: *mut u8, _cmd: *const u8) {
     let mut resp = unsafe { Resp::new(resp) };
-    let mut r = [0u8; 14];
+    let mut r = [0u8; 16];
     for (i, h) in fixes::hits().iter().enumerate() {
         r[i * 2..i * 2 + 2].copy_from_slice(&((*h).min(0xFFFF) as u16).to_le_bytes());
     }

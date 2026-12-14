@@ -129,6 +129,8 @@ instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw 
 | hook `0x666C` (condition) | end of baseband activity (`0x6656`, record `0x82C64`) | decide the call to `0x6194` on the record's word +0x14 (passed as argument) instead of a byte behind its +0x10 pointer, which is dereferenced without a NULL check. Broadcom's slot 6. | build 3017: scenario unchanged |
 | hook `0x84C8` (condition) | link record type 3 / state 12 (`0x84BE`) | additionally require byte +0x25 == 0 before running `0x95F8` + `0x8F1A`; the rest of Broadcom's replacement is the ROM code with helpers inlined. Broadcom's slot 8. | build 3017: scenario unchanged |
 
+| hook `0x5224` | link urgency level (`0x5220`) | re-implemented instruction by instruction; new rule at the end: when byte +0xAC is 1, levels 5 and 6 become 4 (what +0xAC marks is not identified). Broadcom's slot 18 (slot 16 is a second entry into the same code, not ported yet). | build 3018: runs ~8000× per scenario; 2-min A2DP stream 99.9 %, no gaps |
+
 Condition fixes replace one load/compare pair with a `BL` to a naked stub that tests the new
 condition and branches back to one of the ROM function's own continuation points, so nothing else
 of the ROM function is duplicated.
