@@ -131,6 +131,9 @@ instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw 
 
 | hook `0x5224` | link urgency level (`0x5220`) | re-implemented instruction by instruction; new rule at the end: when byte +0xAC is 1, levels 5 and 6 become 4 (what +0xAC marks is not identified). Broadcom's slot 18 (slot 16 is a second entry into the same code, not ported yet). | build 3018: runs ~8000× per scenario; 2-min A2DP stream 99.9 %, no gaps |
 
+| hooks `0x2AE98`, `0x1130C`, `0x2BEFC` | remote name request (`0x2AE96` completion; request start / hand-over) | Remote Host Supported Features Notification (0x3D) keyed on a dedicated "name request" flag (bit 31 of conn+0xEC, set wherever the outstanding bit 22 is set, cleared with event 7) instead of bit 21, which a request handed over from paging (0x1130C) never sets. Broadcom's slots 29–31. | build 3019: Remote_Name_Request to the QC Ultra → event 7 "QC Ultra" from our code; counter 2 |
+| hook `0x16AB8` | activity start (`0x16A9A`) | also store the link (+0x0C) in the activity state 0x82D2C, not only the object (+0x10). Broadcom's slot 37. | build 3019: scenario unchanged |
+
 Condition fixes replace one load/compare pair with a `BL` to a naked stub that tests the new
 condition and branches back to one of the ROM function's own continuation points, so nothing else
 of the ROM function is duplicated.

@@ -12,7 +12,7 @@ use core::mem::transmute;
 
 /// How often each code fix ran (read with vendor command 0xFCF2); plain
 /// volatile counters, an occasional lost increment does not matter.
-pub const FIX_NAMES: [&str; 8] = [
+pub const FIX_NAMES: [&str; 9] = [
     "radio_e8ae0",
     "hci_queues_reset",
     "sco_cleanup",
@@ -21,8 +21,9 @@ pub const FIX_NAMES: [&str; 8] = [
     "activity_reset",
     "radio_calibrate",
     "link_urgency",
+    "name_request_complete",
 ];
-static mut HITS: [u32; 8] = [0; 8];
+static mut HITS: [u32; 9] = [0; 9];
 
 fn hit(i: usize) {
     unsafe {
@@ -31,7 +32,7 @@ fn hit(i: usize) {
     }
 }
 
-pub fn hits() -> [u32; 8] {
+pub fn hits() -> [u32; 9] {
     unsafe { core::ptr::addr_of!(HITS).read_volatile() }
 }
 
@@ -645,4 +646,121 @@ extern "C" fn link_urgency() {
 #[unsafe(naked)]
 pub unsafe extern "C" fn link_urgency_hook() {
     naked_asm!("bl {f}", "pop {{r4, r5, r6, r7, pc}}", f = sym link_urgency);
+}
+
+// -------------------------------------------------------------------------
+// Remote name request: Remote Host Supported Features Notification.
+//
+// During a remote name request the controller should report the remote
+// host's features (HCI event 0x3D, ROM 0x2B608) before Remote Name Request
+// Complete (event 7). ROM 0x2AE96(conn, status) completes a name request:
+// it sends 0x3D when bits 21 and 24 of conn+0x1C are set, then, if bit 22
+// (name request outstanding) is set, fills the pre-allocated event buffer
+// (conn+0x44: [7, 0xFF, status, BD_ADDR, name...]), clears bit 22 and
+// sends it. Bit 21 is set together with bit 22 only when a request starts
+// on the connection itself (0x2BEFC); a request handed over from a paging
+// record (0x1130C) sets only bit 22, so 0x3D is lost there.
+// Broadcom's slots 29-31 use a separate flag instead: bit 31 of conn+0xEC,
+// set wherever bit 22 is set (both places), tested (with bit 24) for 0x3D
+// and cleared when event 7 is sent. Same here.
+// -------------------------------------------------------------------------
+
+const ROM_EVT_REMOTE_HOST_FEATURES: u32 = 0x0002_B608;
+const ROM_COPY: u32 = 0x0005_4984;
+const ROM_EVT_SEND: u32 = 0x0002_AADC;
+const NAME_REQ_FLAG: u32 = 1 << 31; // in conn+0xEC
+
+extern "C" fn name_request_complete(conn: u32, status: u32) {
+    hit(8);
+    let f = rd32(conn + 0x1C);
+    if rd32(conn + 0xEC) & NAME_REQ_FLAG != 0 && f & (1 << 24) != 0 {
+        rom3(ROM_EVT_REMOTE_HOST_FEATURES, conn, conn + 0x3C, 0);
+    }
+    if rd32(conn + 0x1C) & (1 << 22) != 0 {
+        let ev = rd32(conn + 0x44);
+        wr8(ev, 7);
+        wr8(ev + 1, 0xFF);
+        wr8(ev + 2, status as u8);
+        rom3(ROM_COPY, ev + 3, conn + 0x28, 6);
+        wr32(conn + 0x44, 0);
+        wr32(conn + 0x1C, rd32(conn + 0x1C) & !(1 << 22));
+        wr32(conn + 0xEC, rd32(conn + 0xEC) & !NAME_REQ_FLAG);
+        rom3(ROM_EVT_SEND, ev, 0, 0);
+    }
+}
+
+/// BL from 0x2AE98, after 0x2AE96's `push {r4-r6, lr}`: r0 = conn, r1 = status.
+#[unsafe(naked)]
+pub unsafe extern "C" fn name_request_complete_hook() {
+    naked_asm!("bl {f}", "pop {{r4, r5, r6, pc}}", f = sym name_request_complete);
+}
+
+/// Replaces `ldr r3,[r0,#0x1C]; orrs r3,r1` at 0x1130C (r1 = 1 << 22, r0 =
+/// the connection taking over a name request): set bit 22 as the ROM does
+/// plus our flag, continue at the ROM's `bl 0x13068` (0x11312).
+#[unsafe(naked)]
+pub unsafe extern "C" fn name_request_handover_hook() {
+    naked_asm!(
+        "movs r2, #0xEC",
+        "ldr r3, [r0, r2]",
+        "movs r1, #1",
+        "lsls r1, r1, #31",
+        "orrs r3, r1",
+        "str r3, [r0, r2]",
+        "movs r1, #1",
+        "lsls r1, r1, #22",
+        "ldr r3, [r0, #0x1C]",
+        "orrs r3, r1",
+        "str r3, [r0, #0x1C]",
+        "ldr r3, ={cont}",
+        "bx r3",
+        ".ltorg",
+        cont = const 0x0001_1312 | 1,
+    );
+}
+
+/// Replaces `ldr r0,[r5,#0x1C]; movs r1,#3` at 0x2BEFC (start of a name
+/// request on connection r5): set bits 21/22 as the ROM does plus our flag,
+/// continue at 0x2BF06 with r0/r1 as the ROM leaves them.
+#[unsafe(naked)]
+pub unsafe extern "C" fn name_request_start_hook() {
+    naked_asm!(
+        "movs r2, #0xEC",
+        "ldr r0, [r5, r2]",
+        "movs r1, #1",
+        "lsls r1, r1, #31",
+        "orrs r0, r1",
+        "str r0, [r5, r2]",
+        "ldr r0, [r5, #0x1C]",
+        "movs r1, #3",
+        "lsls r1, r1, #21",
+        "orrs r0, r1",
+        "str r0, [r5, #0x1C]",
+        "ldr r3, ={cont}",
+        "bx r3",
+        ".ltorg",
+        cont = const 0x0002_BF06 | 1,
+    );
+}
+
+/// Replaces `str r1,[r5,#0x10]; (bl 0xF40C, first half)` at 0x16AB8 in ROM
+/// 0x16A9A: the activity state at 0x82D2C gets the object (+0x10) and, as
+/// Broadcom's slot 37 adds, the link it belongs to (+0x0C, r4), which the
+/// ROM never stored. Then the ROM's `bl 0xF40C` (r0 = link) is redone and
+/// execution continues at 0x16ABE.
+#[unsafe(naked)]
+pub unsafe extern "C" fn activity_link_hook() {
+    naked_asm!(
+        "str r1, [r5, #0x10]",
+        "str r4, [r5, #0x0C]",
+        "ldr r3, ={f40c}",
+        "bl 2f",
+        "ldr r3, ={cont}",
+        "bx r3",
+        "2:",
+        "bx r3",
+        ".ltorg",
+        f40c = const 0x0000_F40C | 1,
+        cont = const 0x0001_6ABE | 1,
+    );
 }
