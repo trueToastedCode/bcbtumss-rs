@@ -62,6 +62,7 @@ const CONTROL_CLASS: GUID = GUID {
     Data4: [0x9A, 0x77, 0xB2, 0x07, 0x02, 0xA1, 0xD0, 0x02],
 };
 
+const PIPE_TYPE_BULK: i32 = 2;
 const PIPE_TYPE_INTERRUPT: i32 = 3;
 const MDL_MAPPED_TO_SYSTEM_VA: i16 = 0x0001;
 const MDL_SOURCE_IS_NONPAGED_POOL: i16 = 0x0004;
@@ -92,6 +93,10 @@ static CONTROL: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(null_mut());
 static LOWER: AtomicPtr<DEVICE_OBJECT> = AtomicPtr::new(null_mut());
 /// BTHUSB's interrupt-IN (HCI event) pipe handle.
 static EVT_PIPE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// BTHUSB's bulk-OUT (ACL) pipe handle; used to re-download after sleep.
+static BULK_OUT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// A system sleep (S1..S5) was requested since the last device D0.
+static SLEPT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 const IDLE: u32 = 0;
 const ARMING: u32 = 1;
@@ -171,15 +176,32 @@ pub unsafe fn observe_power(irp: PIRP) {
             let p = &(*st).Parameters.Power;
             if p.Type == _POWER_STATE_TYPE::DevicePowerState {
                 DEVICE_POWER.store(p.State.DeviceState as u32, Ordering::Release);
+            } else if p.Type == _POWER_STATE_TYPE::SystemPowerState && p.State.SystemState as u32 > 1 {
+                SLEPT.store(true, Ordering::Release);
             }
         }
     }
+}
+
+/// Whether a system sleep happened since the last call (clears the flag).
+pub fn take_slept() -> bool {
+    SLEPT.swap(false, Ordering::AcqRel)
+}
+
+/// BTHUSB's event and bulk-OUT pipes, once it has selected its configuration.
+pub fn bthusb_pipes() -> Option<crate::usb::Pipes> {
+    let evt = EVT_PIPE.load(Ordering::Acquire);
+    if evt.is_null() {
+        return None;
+    }
+    Some(crate::usb::Pipes { interrupt_in: evt as _, bulk_out: BULK_OUT.load(Ordering::Acquire) as _ })
 }
 
 /// Called on IRP_MN_REMOVE_DEVICE of the filter.
 pub unsafe fn detach() {
     LOWER.store(null_mut(), Ordering::Release);
     EVT_PIPE.store(null_mut(), Ordering::Release);
+    BULK_OUT.store(null_mut(), Ordering::Release);
     let dev = CONTROL.swap(null_mut(), Ordering::AcqRel);
     if !dev.is_null() {
         unsafe {
@@ -359,6 +381,9 @@ unsafe fn learn_pipes(urb: *mut URB) {
             let pi = &*base.add(i);
             if pi.PipeType as i32 == PIPE_TYPE_INTERRUPT && pi.EndpointAddress & 0x80 != 0 {
                 EVT_PIPE.store(pi.PipeHandle as *mut c_void, Ordering::Release);
+            }
+            if pi.PipeType as i32 == PIPE_TYPE_BULK && pi.EndpointAddress & 0x80 == 0 {
+                BULK_OUT.store(pi.PipeHandle as *mut c_void, Ordering::Release);
             }
         }
     }

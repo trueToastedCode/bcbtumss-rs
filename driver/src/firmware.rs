@@ -228,18 +228,19 @@ unsafe fn read_file_at(path_w: &[u16]) -> Result<Vec<u8>, NTSTATUS> {
     }
 }
 
-/// Run the complete patchram download. Never fails the device start: on any
-/// error the controller simply keeps running its ROM firmware.
-pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
+struct Prepared {
+    cmds: Vec<Vec<u8>>,
+    expected: Option<u16>,
+    cfg: Config,
+}
+
+/// Read the configured patchram file and turn it into Write_RAM commands.
+unsafe fn prepare(key: &DeviceKey) -> Option<Prepared> {
     unsafe {
-        let Some(key) = DeviceKey::open(pdo) else {
-            println!("bcbtums_rs: cannot open device registry key");
-            return;
-        };
         // Dev override (not touched by the INF): PatchRamFileOverride wins over RAMPatchFileName.
         let Some(name) = key.string("PatchRamFileOverride").or_else(|| key.string("RAMPatchFileName")) else {
             println!("bcbtums_rs: no RAMPatchFileName configured, nothing to do");
-            return;
+            return None;
         };
         let name_s = name.to_string_lossy();
         let expected = bcm_patchram::build_number_from_filename(&name_s);
@@ -261,7 +262,7 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
             Err(s) => {
                 println!("bcbtums_rs: cannot read {}: {:#x}", name_s, s);
                 key.set_dword(REG_RESULT, 0x100);
-                return;
+                return None;
             }
         };
         let cmds = match bcm_patchram::write_ram_commands(&hex) {
@@ -269,7 +270,7 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
             Err(e) => {
                 println!("bcbtums_rs: bad hex file {}: {:?}", name_s, e);
                 key.set_dword(REG_RESULT, 0x101);
-                return;
+                return None;
             }
         };
         drop(hex);
@@ -279,6 +280,22 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
             cmds.len(),
             expected
         );
+        Some(Prepared { cmds, expected, cfg })
+    }
+}
+
+/// Run the complete patchram download at device start. Never fails the
+/// device start: on any error the controller simply keeps running its ROM
+/// firmware.
+pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
+    unsafe {
+        let Some(key) = DeviceKey::open(pdo) else {
+            println!("bcbtums_rs: cannot open device registry key");
+            return;
+        };
+        let Some(Prepared { cmds, expected, cfg }) = prepare(&key) else {
+            return;
+        };
 
         let pipes = match usb::select_configuration(lower) {
             Ok(p) => p,
@@ -306,6 +323,58 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
                 }
             }
         }
+        let ok = run_downloader(&key, lower, &pipes, &mut asm, cfg, cmds, expected);
+        if ok {
+            run_probes(&key, lower, &pipes, &mut asm);
+        }
+    }
+}
+
+/// After a system sleep the controller may have lost power: it then runs
+/// its ROM again (build 0) although the device was never restarted, and
+/// BTHUSB re-initialises it as it is. Called while the D0 IRP is held below
+/// BTHUSB (so nothing else talks to the controller), with BTHUSB's own pipe
+/// handles (its configuration stays selected across a reset-resume).
+/// Results: PatchRamResumeBuild (build found, 0xFFFF = no answer),
+/// PatchRamResumeResult (as PatchRamResult), PatchRamResumeCount.
+pub unsafe fn restore_after_sleep(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT, pipes: &usb::Pipes) {
+    unsafe {
+        let Some(key) = DeviceKey::open(pdo) else {
+            return;
+        };
+        let mut asm = EventAssembler::new();
+        let build = query_build_quick(lower, pipes, &mut asm);
+        key.set_dword("PatchRamResumeBuild", build.map(|b| b as u32).unwrap_or(0xFFFF));
+        if build != Some(0) {
+            return; // still patched (power kept) or no answer: leave it alone
+        }
+        let n = key.dword("PatchRamResumeCount").unwrap_or(0);
+        key.set_dword("PatchRamResumeCount", n.wrapping_add(1));
+        let Some(Prepared { cmds, expected, mut cfg }) = prepare(&key) else {
+            return;
+        };
+        if pipes.bulk_out.is_null() {
+            cfg.write_ram_transport = Transport::Control;
+        }
+        println!("bcbtums_rs: controller lost its firmware during sleep, downloading again");
+        let ok = run_downloader(&key, lower, pipes, &mut asm, cfg, cmds, expected);
+        let r = key.dword(REG_RESULT).unwrap_or(0x1FF);
+        key.set_dword("PatchRamResumeResult", if ok { r } else { 0x1FF });
+    }
+}
+
+/// Drive the Downloader state machine over USB; record the outcome.
+unsafe fn run_downloader(
+    key: &DeviceKey,
+    lower: PDEVICE_OBJECT,
+    pipes: &usb::Pipes,
+    asm: &mut EventAssembler,
+    cfg: Config,
+    cmds: Vec<Vec<u8>>,
+    expected: Option<u16>,
+) -> bool {
+    unsafe {
+        let pipes = pipes;
         let mut dl = Downloader::new(cfg, cmds, expected);
         let mut act = dl.start();
         let outcome = loop {
@@ -313,11 +382,11 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
                 Action::Send { transport, cmd } => {
                     let s = match transport {
                         Transport::Control => usb::send_control(lower, &cmd),
-                        Transport::Bulk => usb::send_bulk(lower, &pipes, &cmd),
+                        Transport::Bulk => usb::send_bulk(lower, pipes, &cmd),
                     };
                     dl.step(Input::Sent(if wdm::nt_success(s) { Ok(()) } else { Err(s) }))
                 }
-                Action::ReadEvent { timeout_ms } => match usb::read_event(lower, &pipes, &mut asm, timeout_ms) {
+                Action::ReadEvent { timeout_ms } => match usb::read_event(lower, pipes, asm, timeout_ms) {
                     Ok(Some(ev)) => dl.step(Input::Event(&ev)),
                     Ok(None) => dl.step(Input::Timeout),
                     Err(s) => dl.step(Input::Sent(Err(s))),
@@ -350,9 +419,26 @@ pub unsafe fn download(pdo: PDEVICE_OBJECT, lower: PDEVICE_OBJECT) {
                 key.set_dword(REG_RESULT, 0x1FF);
             }
         }
-        if ok {
-            run_probes(&key, lower, &pipes, &mut asm);
+        ok
+    }
+}
+
+/// Like query_build, but bounded tightly (held D0 IRP): one command, at
+/// most four events of 500 ms.
+unsafe fn query_build_quick(lower: PDEVICE_OBJECT, pipes: &usb::Pipes, asm: &mut EventAssembler) -> Option<u16> {
+    unsafe {
+        if !wdm::nt_success(usb::send_control(lower, &bcm_patchram::hci::CMD_READ_VERBOSE_CONFIG)) {
+            return None;
         }
+        for _ in 0..4 {
+            let ev = usb::read_event(lower, pipes, asm, 500).ok()??;
+            if let Some(cc) = bcm_patchram::hci::parse_command_complete(&ev) {
+                if let Some(vc) = bcm_patchram::hci::parse_verbose_config(&cc) {
+                    return Some(vc.build);
+                }
+            }
+        }
+        None
     }
 }
 
