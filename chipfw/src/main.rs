@@ -25,7 +25,7 @@ use hci::{Cmd, Handler, Resp};
 
 /// Firmware build number reported by FC79 / HCI revision (12 bits!).
 /// chipfw/build.ps1 reads it from here and passes it to bcmfw.
-pub const BUILD: u16 = 3011;
+pub const BUILD: u16 = 3012;
 
 /// One hook: replace the ROM word at `rom_addr` with `BL target`.
 #[repr(C)]
@@ -36,7 +36,7 @@ pub struct Hook {
 
 #[used]
 #[unsafe(link_section = ".bcbtums.hooks")]
-static HOOKS: [Hook; 4] = [
+static HOOKS: [Hook; 6] = [
     // HCI command dispatcher (ROM 0x2A948..): `bl 0x2A914` = handler lookup.
     Hook { rom_addr: 0x0002_A9D0, target: hci_lookup_hook },
     // LE advertising-report batch flushes (`bl 0x46E80` with r0 = batch):
@@ -46,6 +46,9 @@ static HOOKS: [Hook; 4] = [
     // The third flush (`adds r0,r5,#0; bl 0x46E80` at 0x47BC8) is not
     // word-aligned; hook the preceding `cmp r0,#0; beq 0x47BCE` instead.
     Hook { rom_addr: 0x0004_7BC4, target: adv_flush_cond_hook },
+    // ROM bug fixes with code (see fixes.rs)
+    Hook { rom_addr: 0x0000_E088, target: fixes::radio_e8ae0_hook },
+    Hook { rom_addr: 0x0002_6AC0, target: fixes::hci_queues_reset_hook },
 ];
 
 /// Replaces `bl 0x46E80`: filter the batch, then let the ROM send it.

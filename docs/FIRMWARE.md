@@ -118,6 +118,8 @@ instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw 
 |---|---|---|---|
 | word | `0x463A4` in `le_conn_params_valid` (`0x4638C`) | LE peripheral latency limit 500 → 499 (Core 4.0 Vol 2 Part E 7.8.12: 0x0000–0x01F3). Broadcom's slot 81 makes the same change. | build 3010: LE_Create_Connection with latency 0x1F4 → status 0x12 (3009/ROM: accepted); 0x1F3 still accepted |
 | word | `0x08098` in the baseband scheduler (`0x7F36`) | activity exactly 4 half-slots away is treated as "due now" instead of being armed (one half-slot more lead time). Broadcom's slot 13. | build 3011: regression scenario unchanged |
+| word `0xE084` + hook `0xE088` | `radio_e8ae0` (`0xE086`) | after writing radio register `0xE8AE0`, re-apply the radio parameter set (`0x55308`) when the mode byte `0x80838` is 3 (meaning of mode 3 not identified). Broadcom's slots 3/4. | build 3012: words read back; scenario unchanged |
+| hook `0x26AC0` | HCI_Reset queue flush (`0x26ABC`) | free the pool buffer still owned by a record at `0x85980` (state 2) before the reset clears it – a buffer leak per reset. Broadcom's slot 26. | build 3012: scenario unchanged (reset runs at every stack start) |
 
 ### Broadcom's 14 one-word patches, triaged
 
