@@ -25,7 +25,7 @@ use hci::{Cmd, Handler, Resp};
 
 /// Firmware build number reported by FC79 / HCI revision (12 bits!).
 /// chipfw/build.ps1 reads it from here and passes it to bcmfw.
-pub const BUILD: u16 = 3010;
+pub const BUILD: u16 = 3011;
 
 /// One hook: replace the ROM word at `rom_addr` with `BL target`.
 #[repr(C)]

@@ -117,6 +117,30 @@ instructions directly (`.bcbtums.words`, checked against the ROM dump by `bcmfw 
 | Slot | ROM | What | Verified |
 |---|---|---|---|
 | word | `0x463A4` in `le_conn_params_valid` (`0x4638C`) | LE peripheral latency limit 500 → 499 (Core 4.0 Vol 2 Part E 7.8.12: 0x0000–0x01F3). Broadcom's slot 81 makes the same change. | build 3010: LE_Create_Connection with latency 0x1F4 → status 0x12 (3009/ROM: accepted); 0x1F3 still accepted |
+| word | `0x08098` in the baseband scheduler (`0x7F36`) | activity exactly 4 half-slots away is treated as "due now" instead of being armed (one half-slot more lead time). Broadcom's slot 13. | build 3011: regression scenario unchanged |
+
+### Broadcom's 14 one-word patches, triaged
+
+Checked by scanning Broadcom's patch code for calls/pointers to the ROM functions and data each
+word patch touches. Only patches whose effect is complete on its own can be ported as a word.
+
+| Broadcom slot | ROM | Low-level change | Standalone? |
+|---|---|---|---|
+| 81 | `0x463A4` | LE latency limit 500 → 499 | yes → ported (3010) |
+| 13 | `0x08098` | scheduler lead-time threshold +1 half-slot | yes (nothing else references `0x7F36`) → ported (3011) |
+| 3, 39, 91 | `0x0E084`, `0x0EA28`, `0x45F6C` | turn the first instruction of the next function into `push {lr}` | no: prologue for a code hook in the next slot (4, 40, 92) |
+| 33 | `0x27B58` | `bl 0x26C00` → `bl` into Broadcom code | no: code patch |
+| 10, 11 | `0x0B524`, `0x04FC4` | skip the "received DM1 → update link flow bit" block (`0x27AC2`) in two receive paths | no: Broadcom code calls `0x27AC2` itself (`0x952B8`) |
+| 17 | `0x0DA80` | drop a call to `0x1C884` (hardware command + busy-wait) in link state 12 | no: Broadcom code issues it elsewhere (`0x941A2`) |
+| 59 | `0x4B8D0` | LE: don't report a completed packet (`0x29550`) when a queued packet is dropped | no: Broadcom code reports it (`0x98740`) |
+| 72 | `0x4731C` | LE: link-layer message 10 no longer sends LE Connection Complete (status 0x08) | no: Broadcom code sends it (`0x98AA2`, `0x98FE2`) |
+| 77 | `0x4A30C` | LE: skip posting link-layer message 2 and `0x48644` after connection setup | no: Broadcom code posts it (`0x98358`…) |
+| 80 | `0x4A9C4` | drop a store of 1 to flag `0x8CCFD` | no: Broadcom code handles the flag (`0x983E4`, `0x986DC`) |
+| 96 | `0x2647C` | `*p |= v` → `*p = v` (`0x80AE4`) | no: Broadcom code reimplements it (`0x9A0CC`) |
+
+The non-standalone ones move work from the ROM into Broadcom's replacement code. Porting just
+the word would delete that work (e.g. lose a Number_Of_Completed_Packets credit or an LE
+Connection Complete), so they are left for when the corresponding code patch is understood.
 
 ## Milestones
 
